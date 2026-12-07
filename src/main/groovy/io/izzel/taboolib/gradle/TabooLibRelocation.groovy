@@ -386,10 +386,15 @@ class TabooLibRelocation implements Serializable {
 
     byte[] buildVersion() {
         def file = Builder.startBukkitFile()
+        // kotlin 始终写真实版本：该值同时驱动运行时重定向命名空间（kotlin<版本数字>），
+        // 写成 null 会把框架模块重定向到不存在的 kotlinnull 包导致启动崩溃。
+        // 「不下载 Kotlin 环境」由独立开关 skip-kotlin-download 表达（skipKotlin  DSL 开关），
+        // 二者解耦后内嵌重定向场景才能成立。
         file.addAll([
-                "kotlin=" + (skipKotlin ? "null" : kotlinVersion),
+                "kotlin=" + kotlinVersion,
                 "kotlin-coroutines=" + coroutinesVersion,
                 "taboolib=" + taboolibVersion,
+                "skip-kotlin-download=" + skipKotlin,
                 "skip-kotlin-relocate=" + skipKotlinRelocate,
                 "skip-taboolib-relocate=" + skipTabooLibRelocate
         ])
