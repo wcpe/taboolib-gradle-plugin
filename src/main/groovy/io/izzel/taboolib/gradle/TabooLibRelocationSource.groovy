@@ -60,6 +60,11 @@ class TabooLibRelocationSource implements Serializable {
     private final Provider<String> envFileLibs
     private final Provider<String> envFileAssets
 
+    /** 自打包模式：把 TabooLib 模块内嵌进插件 jar，运行期不再下载 */
+    private final Provider<Boolean> bundleModules
+    /** 内嵌模块的初始化入口（main 类 -> main-method） */
+    private final Provider<Map<String, String>> bundledInits
+
     TabooLibRelocationSource(boolean api,
                             Provider<String> taboolibVersion,
                             Provider<String> coroutinesVersion,
@@ -91,7 +96,9 @@ class TabooLibRelocationSource implements Serializable {
                             Provider<String> envRepoTabooLib,
                             Provider<String> envFileLibs,
                             Provider<String> envFileAssets,
-                            Provider<File> inJar) {
+                            Provider<File> inJar,
+                            Provider<Boolean> bundleModules,
+                            Provider<Map<String, String>> bundledInits) {
         this.api = api
         this.taboolibVersion = taboolibVersion
         this.coroutinesVersion = coroutinesVersion
@@ -124,6 +131,8 @@ class TabooLibRelocationSource implements Serializable {
         this.envRepoTabooLib = envRepoTabooLib
         this.envFileLibs = envFileLibs
         this.envFileAssets = envFileAssets
+        this.bundleModules = bundleModules
+        this.bundledInits = bundledInits
     }
 
     /**
@@ -174,6 +183,8 @@ class TabooLibRelocationSource implements Serializable {
         target.envRepoTabooLib = envRepoTabooLib.get()
         target.envFileLibs = envFileLibs.get()
         target.envFileAssets = envFileAssets.get()
+        target.bundleModules = bundleModules.get()
+        target.bundledInits = bundledInits.get()
 
         target.coroutinesVersion = coroutines
         target.taboolibVersion = version

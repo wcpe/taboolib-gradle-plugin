@@ -194,7 +194,7 @@ class TabooLibPlugin implements Plugin<Project> {
             return []
         }
         return tabooExt.env.modules.findAll { String module ->
-            boolean inline = api || (isCoreModule(module) && !tabooExt.subproject)
+            boolean inline = api || tabooExt.env.bundleModules || (isCoreModule(module) && !tabooExt.subproject)
             return inline == forTaboo
         }.collect { String module ->
             dependencyHandler.create("io.izzel.taboolib:${module}:${version}")
@@ -308,6 +308,52 @@ class TabooLibPlugin implements Plugin<Project> {
         def gradleDeleteCode = project.providers.gradleProperty('DeleteCode')
         def deleteCode = project.providers.provider { localExtra.has('DeleteCode') || gradleDeleteCode.isPresent() }
 
+        // 自打包模式：从各 TabooLib 模块 jar 的 extra.properties 读取初始化入口
+        //
+        // 注意：不能直接解析 `taboo` 配置——它可能包含 `taboo project(':x')` 这样的工程依赖，
+        // 在配置期解析会迫使 Gradle 去配置上游子工程（曾实测触发「在配置期嵌套配置其它工程 →
+        // kotlin.jvm 应用时 projectsEvaluated 非法上下文」而整构建失败）。
+        // 因此这里另建一个只含 TabooLib 模块坐标的 detached configuration 来取 jar。
+        def configurations = project.configurations
+        def dependencyHandler = project.dependencies
+        def bundleModules = project.provider { environment.bundleModules }
+        def bundledInits = project.provider {
+            Map<String, String> inits = new LinkedHashMap<>()
+            if (!environment.bundleModules) {
+                return inits
+            }
+            String version = versions.taboolib
+            if (version == null) {
+                return inits
+            }
+            try {
+                def dependencies = environment.modules.collect { String module ->
+                    dependencyHandler.create("io.izzel.taboolib:${module}:${version}")
+                }
+                def files = configurations.detachedConfiguration(dependencies as org.gradle.api.artifacts.Dependency[]).files
+                files.each { File f ->
+                    if (f.name.endsWith(".jar")) {
+                        new java.util.zip.ZipFile(f).withCloseable { java.util.zip.ZipFile zf ->
+                            def entry = zf.getEntry("META-INF/taboolib/extra.properties")
+                            if (entry != null) {
+                                Properties props = new Properties()
+                                zf.getInputStream(entry).withCloseable { props.load(it) }
+                                String main = props.getProperty("main")
+                                String method = props.getProperty("main-method")
+                                if (main != null && method != null) {
+                                    main.split(",").each { String cls ->
+                                        if (!cls.trim().isEmpty()) inits.put(cls.trim(), method.trim())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            return inits
+        }
+
         return new TabooLibRelocationSource(
                 api,
                 project.provider { versions.taboolib },
@@ -340,7 +386,9 @@ class TabooLibPlugin implements Plugin<Project> {
                 project.provider { environment.repoTabooLib },
                 project.provider { environment.fileLibs },
                 project.provider { environment.fileAssets },
-                project.providers.provider { archiveLocation.get().asFile })
+                project.providers.provider { archiveLocation.get().asFile },
+                bundleModules,
+                bundledInits)
     }
 
     /**

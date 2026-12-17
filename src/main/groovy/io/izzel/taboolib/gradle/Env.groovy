@@ -72,6 +72,27 @@ class Env {
     /** 安装模块 */
     Set<String> modules = ["common", "common-env", "common-util", "common-legacy-api", "common-platform-api", "common-reflex"]
 
+    /**
+     * 自打包模式：把 `modules` 中声明的 TabooLib 模块直接内嵌进插件 jar（随重定位一起改包名），
+     * 运行期不再下载这些模块 jar，只有外部依赖（Kotlin、第三方库等）仍按需下载。
+     *
+     * 产物里会写入 `META-INF/taboolib/bundled.properties` 记录各模块的初始化入口，
+     * 运行期（PrimitiveLoader）读到它后会跳过模块下载并直接调用内嵌的初始化方法。
+     */
+    boolean bundleModules = false
+
+    boolean getBundleModules() {
+        return bundleModules
+    }
+
+    boolean isBundleModules() {
+        return bundleModules
+    }
+
+    void setBundleModules(boolean value) {
+        bundleModules = value
+    }
+
     /** 安装模块 */
     def install(Object... name) {
         name.each {

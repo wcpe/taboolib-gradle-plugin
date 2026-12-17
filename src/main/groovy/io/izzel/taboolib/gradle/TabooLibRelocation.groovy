@@ -61,6 +61,10 @@ class TabooLibRelocation implements Serializable {
 
     String envFileAssets
 
+    boolean bundleModules
+
+    Map<String, String> bundledInits
+
     boolean enableLegacyDependencyResolver
 
     boolean enableIsolatedClassloader
@@ -112,6 +116,8 @@ class TabooLibRelocation implements Serializable {
                 envRepoTabooLib: envRepoTabooLib,
                 envFileLibs: envFileLibs,
                 envFileAssets: envFileAssets,
+                bundleModules: bundleModules,
+                bundledInits: bundledInits == null ? null : bundledInits.collect { k, v -> [k, v] },
                 enableLegacyDependencyResolver: enableLegacyDependencyResolver,
                 enableIsolatedClassloader: enableIsolatedClassloader,
                 disableOnSkippedVersion: disableOnSkippedVersion,
@@ -226,6 +232,10 @@ class TabooLibRelocation implements Serializable {
             // 插件文件
             buildPlatformFiles().each { path, bytes ->
                 extraEntries.add(TabooLibRelocation.toDeflatedEntry(path, bytes))
+            }
+            if (bundleModules) {
+                // 自打包模式：记录内嵌模块的初始化入口，运行期据此跳过模块下载并调用这些方法
+                extraEntries.add(TabooLibRelocation.toDeflatedEntry("META-INF/taboolib/bundled.properties", buildBundled()))
             }
             TabooLibRelocation.writeJar(tempOut1, results, extraEntries)
             def writeTime = System.currentTimeMillis() - writeStart
@@ -379,9 +389,42 @@ class TabooLibRelocation implements Serializable {
                 "disable-on-skipped-version=" + disableOnSkippedVersion,
                 "disable-on-unsupported-version=" + disableOnUnsupportedVersion,
                 "disable-when-primitive-loader-error=" + disableWhenPrimitiveLoaderError,
-                "module=" + modulesSet.join(',')
+                // 自打包模式：模块已内嵌进插件 jar，运行期不再下载；module 置空
+                "module=" + (bundleModules ? "" : modulesSet.join(','))
         ])
         return file.join('\n').getBytes(StandardCharsets.UTF_8)
+    }
+
+    /**
+     * 自打包模式下内嵌模块的初始化入口清单（每行 `mainClass=mainMethod`）。
+     */
+    byte[] buildBundled() {
+        StringBuilder sb = new StringBuilder()
+        if (bundledInits != null && !bundledInits.isEmpty()) {
+            // 初始化顺序必须与运行期 loadAll 的模块加载顺序一致：
+            // common-env（启动 Kotlin 环境）→ common-util → common-platform-api → 其余模块
+            List<String> keys = new ArrayList<>(bundledInits.keySet())
+            keys.sort({ String a, String b -> TabooLibRelocation.initPriority(a) <=> TabooLibRelocation.initPriority(b) } as Comparator)
+            keys.each { String cls -> sb.append(cls).append('=').append(bundledInits.get(cls)).append('\n') }
+        }
+        return sb.toString().getBytes(StandardCharsets.UTF_8)
+    }
+
+    /** 自打包模式下各内嵌模块初始化入口的优先级（小的先执行） */
+    private static int initPriority(String cls) {
+        if (cls == "common.env.RuntimeEnv") {
+            return 0
+        }
+        if (cls.startsWith("common.inject.") || cls.startsWith("common.io.")) {
+            return 1
+        }
+        if (cls.startsWith("common.platform.")) {
+            return 2
+        }
+        if (cls.startsWith("module.nms.")) {
+            return 3
+        }
+        return 10
     }
 
     byte[] buildVersion() {
