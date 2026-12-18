@@ -194,7 +194,7 @@ class TabooLibPlugin implements Plugin<Project> {
             return []
         }
         return tabooExt.env.modules.findAll { String module ->
-            boolean inline = api || tabooExt.env.bundleModules || (isCoreModule(module) && !tabooExt.subproject)
+            boolean inline = !tabooExt.env.sharedTabooLib && (api || tabooExt.env.bundleModules || (isCoreModule(module) && !tabooExt.subproject))
             return inline == forTaboo
         }.collect { String module ->
             dependencyHandler.create("io.izzel.taboolib:${module}:${version}")
@@ -317,6 +317,7 @@ class TabooLibPlugin implements Plugin<Project> {
         def configurations = project.configurations
         def dependencyHandler = project.dependencies
         def bundleModules = project.provider { environment.bundleModules }
+        def sharedTabooLib = project.provider { environment.sharedTabooLib }
         def bundledInits = project.provider {
             Map<String, String> inits = new LinkedHashMap<>()
             if (!environment.bundleModules) {
@@ -388,7 +389,8 @@ class TabooLibPlugin implements Plugin<Project> {
                 project.provider { environment.fileAssets },
                 project.providers.provider { archiveLocation.get().asFile },
                 bundleModules,
-                bundledInits)
+                bundledInits,
+                sharedTabooLib)
     }
 
     /**

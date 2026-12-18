@@ -64,6 +64,8 @@ class TabooLibRelocationSource implements Serializable {
     private final Provider<Boolean> bundleModules
     /** 内嵌模块的初始化入口（main 类 -> main-method） */
     private final Provider<Map<String, String>> bundledInits
+    /** 共享 TabooLib 模式：模块不内嵌，由外部 TabooLib 提供者插件提供 */
+    private final Provider<Boolean> sharedTabooLib
 
     TabooLibRelocationSource(boolean api,
                             Provider<String> taboolibVersion,
@@ -98,7 +100,8 @@ class TabooLibRelocationSource implements Serializable {
                             Provider<String> envFileAssets,
                             Provider<File> inJar,
                             Provider<Boolean> bundleModules,
-                            Provider<Map<String, String>> bundledInits) {
+                            Provider<Map<String, String>> bundledInits,
+                            Provider<Boolean> sharedTabooLib) {
         this.api = api
         this.taboolibVersion = taboolibVersion
         this.coroutinesVersion = coroutinesVersion
@@ -133,6 +136,7 @@ class TabooLibRelocationSource implements Serializable {
         this.envFileAssets = envFileAssets
         this.bundleModules = bundleModules
         this.bundledInits = bundledInits
+        this.sharedTabooLib = sharedTabooLib
     }
 
     /**
@@ -148,7 +152,9 @@ class TabooLibRelocationSource implements Serializable {
         String version = taboolibVersion.getOrNull()
         String coroutines = coroutinesVersion.getOrNull()
         boolean skipKotlinRelocateValue = skipKotlinRelocate.get()
-        boolean skipTabooLibRelocateValue = skipTabooLibRelocate.get()
+        boolean sharedTabooLibValue = sharedTabooLib.get()
+        // 共享模式下 taboolib 类由提供者插件按原包名提供，本插件不得把引用重定位到自己的前缀
+        boolean skipTabooLibRelocateValue = skipTabooLibRelocate.get() || sharedTabooLibValue
         // 归一化后的 Kotlin 版本号用于重定位包名（去掉分隔符）
         String rawKotlinVersion = kotlinVersion.getOrNull()
         String compactKotlinVersion = rawKotlinVersion == null ? null : rawKotlinVersion.replaceAll("[._-]", "")
@@ -185,6 +191,7 @@ class TabooLibRelocationSource implements Serializable {
         target.envFileAssets = envFileAssets.get()
         target.bundleModules = bundleModules.get()
         target.bundledInits = bundledInits.get()
+        target.sharedTabooLib = sharedTabooLibValue
 
         target.coroutinesVersion = coroutines
         target.taboolibVersion = version

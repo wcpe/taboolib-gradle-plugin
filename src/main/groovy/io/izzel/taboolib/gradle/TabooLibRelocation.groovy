@@ -65,6 +65,8 @@ class TabooLibRelocation implements Serializable {
 
     Map<String, String> bundledInits
 
+    boolean sharedTabooLib
+
     boolean enableLegacyDependencyResolver
 
     boolean enableIsolatedClassloader
@@ -118,6 +120,7 @@ class TabooLibRelocation implements Serializable {
                 envFileAssets: envFileAssets,
                 bundleModules: bundleModules,
                 bundledInits: bundledInits == null ? null : bundledInits.collect { k, v -> [k, v] },
+                sharedTabooLib: sharedTabooLib,
                 enableLegacyDependencyResolver: enableLegacyDependencyResolver,
                 enableIsolatedClassloader: enableIsolatedClassloader,
                 disableOnSkippedVersion: disableOnSkippedVersion,
@@ -231,7 +234,20 @@ class TabooLibRelocation implements Serializable {
             }
             // 插件文件
             buildPlatformFiles().each { path, bytes ->
+                if (sharedTabooLib && path.endsWith('.yml')) {
+                    // 共享模式：Paper 的 JavaPlugin 构造会用「实例类的类加载器」做一次性校验，
+                    // 共享的 taboolib.platform.BukkitPlugin 属于提供者插件，不能再被其它插件实例化。
+                    // 所以为每个插件生成一个自己的子类（放在本插件 jar 内），plugin.yml 指向它。
+                    bytes = new String(bytes, StandardCharsets.UTF_8)
+                            .replace('main: taboolib.platform.BukkitPlugin', 'main: ' + sharedMainClass())
+                            .getBytes(StandardCharsets.UTF_8)
+                }
                 extraEntries.add(TabooLibRelocation.toDeflatedEntry(path, bytes))
+            }
+            if (sharedTabooLib) {
+                // 共享模式下生成的插件主类（每个插件一个子类，继承共享的 taboolib.platform.BukkitPlugin）
+                String mainInternal = sharedMainClass().replace('.', '/')
+                extraEntries.add(TabooLibRelocation.toDeflatedEntry(mainInternal + ".class", buildSharedMainClass()))
             }
             if (bundleModules) {
                 // 自打包模式：记录内嵌模块的初始化入口，运行期据此跳过模块下载并调用这些方法
@@ -389,10 +405,39 @@ class TabooLibRelocation implements Serializable {
                 "disable-on-skipped-version=" + disableOnSkippedVersion,
                 "disable-on-unsupported-version=" + disableOnUnsupportedVersion,
                 "disable-when-primitive-loader-error=" + disableWhenPrimitiveLoaderError,
-                // 自打包模式：模块已内嵌进插件 jar，运行期不再下载；module 置空
-                "module=" + (bundleModules ? "" : modulesSet.join(','))
+                // 自打包模式：模块已内嵌进插件 jar，运行期不再下载；共享模式：模块由外部提供者插件提供
+                "module=" + ((bundleModules || sharedTabooLib) ? "" : modulesSet.join(','))
         ])
         return file.join('\n').getBytes(StandardCharsets.UTF_8)
+    }
+
+    /**
+     * 共享模式下为插件生成的主类全名（继承 taboolib.platform.BukkitPlugin，放在本插件 jar 内）。
+     */
+    String sharedMainClass() {
+        String name = pluginDescription?.name ?: projectName
+        String simple = (name ?: 'Plugin').replaceAll('[^A-Za-z0-9_]', '_')
+        return projectGroup + '.' + simple + 'Plugin'
+    }
+
+    /**
+     * 生成共享模式下的插件主类字节码：
+     * `public class XxxPlugin extends taboolib.platform.BukkitPlugin { public XxxPlugin() { super(); } }`
+     */
+    byte[] buildSharedMainClass() {
+        String internal = sharedMainClass().replace('.', '/')
+        def cw = new ClassWriter(0)
+        cw.visit(org.objectweb.asm.Opcodes.V1_8, org.objectweb.asm.Opcodes.ACC_PUBLIC, internal, null,
+                'taboolib/platform/BukkitPlugin', null)
+        def mv = cw.visitMethod(org.objectweb.asm.Opcodes.ACC_PUBLIC, '<init>', '()V', null, null)
+        mv.visitCode()
+        mv.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 0)
+        mv.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESPECIAL, 'taboolib/platform/BukkitPlugin', '<init>', '()V', false)
+        mv.visitInsn(org.objectweb.asm.Opcodes.RETURN)
+        mv.visitMaxs(1, 1)
+        mv.visitEnd()
+        cw.visitEnd()
+        return cw.toByteArray()
     }
 
     /**

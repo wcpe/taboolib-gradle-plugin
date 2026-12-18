@@ -93,6 +93,25 @@ class Env {
         bundleModules = value
     }
 
+    /**
+     * 共享 TabooLib 模式：TabooLib 模块不再内嵌进插件 jar（仅编译期可见），运行期由单独的
+     * TabooLib 提供者插件（taboolib.* 原包名）提供；本插件代码对 taboolib.* 的引用也不重定位。
+     * 与 bundleModules（自打包）互斥：前者依赖外部提供者，后者自带一份。
+     */
+    boolean sharedTabooLib = false
+
+    boolean getSharedTabooLib() {
+        return sharedTabooLib
+    }
+
+    boolean isSharedTabooLib() {
+        return sharedTabooLib
+    }
+
+    void setSharedTabooLib(boolean value) {
+        sharedTabooLib = value
+    }
+
     /** 安装模块 */
     def install(Object... name) {
         name.each {
