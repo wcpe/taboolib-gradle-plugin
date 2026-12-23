@@ -16,13 +16,9 @@ permissions:
 
 jobs:
   check:
-    name: Gradle ${{ matrix.gradle-version }} 构建与缓存回归
+    name: Gradle 9.9.3 构建与缓存回归
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        gradle-version: ['9.4.0', '9.5.0']
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -39,7 +35,7 @@ jobs:
       - name: 配置 Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: ${{ matrix.gradle-version }}
+          gradle-version: '9.9.3'
 
       - name: 构建、功能回归与插件校验
         # build 依赖 check，check 已包含真实消费工程 functionalTest。
@@ -53,7 +49,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: taboolib-check-gradle-${{ matrix.gradle-version }}
+          name: taboolib-check-gradle-9.9.3
           path: |
             build/reports/
             build/test-results/
