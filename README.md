@@ -49,7 +49,8 @@ taboolib {
 ## 版本说明
 
 - 构建优先采用 `-Pversion`；否则使用当前提交的 `vX.Y.Z` 标签（可带预发布后缀，去掉 `v`），或由最近有效标签、提交距离和短哈希推导开发版。无有效标签时使用开发版本，不再手改 `gradle.properties`。
-- 仅推送有效版本标签（例如 `v3.0.0`）才触发远程发布；普通提交只做验证。框架另行发布，不随本插件发布提供者。
+- 快照由 PR 自动发布到 `maven-snapshots` 并上传插件产物；快照版本优先使用手动输入，否则从最近的有效 `vX.Y.Z` 标签推导并追加 `-SNAPSHOT`，暂无有效标签时使用 `3.0.0-SNAPSHOT`。
+- 正式发布仅在推送有效版本标签（例如 `v3.0.0`）时触发；普通提交只做验证与快照发布。框架另行发布，不随本插件发布提供者。
 
 发布前先确认目标提交在 `main` 的「构建与缓存回归」通过，再为同一提交创建并推送版本 tag。该 CI 在 Gradle 9.4.0、9.5.0 上运行 `build validatePlugins`，其中 `build` → `check` 包含 `functionalTest`。tag 发布工作流会复用同一套验证，通过后才发布 Maven，Maven 发布成功后才创建 GitHub Release。所有 GitHub Release 命令明确使用当前 fork 仓库，且仅为已有 tag 创建 Release。
 
