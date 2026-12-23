@@ -1,7 +1,12 @@
 //file:noinspection unused
 package io.izzel.taboolib.gradle
 
+import org.gradle.api.InvalidUserDataException
+
 class Env {
+
+    /** 构建期模块解析、仓库过滤和缓存刷新统一使用此分组。 */
+    static final String MODULE_GROUP = 'top.wcpe.taboolib'
 
     /** 调试模式 */
     boolean debug = false
@@ -16,14 +21,8 @@ class Env {
      * TabooLib 仓库地址：**仅**作为运行期自举下载的仓库，会被写进产物
      * `META-INF/taboolib/env.properties` 的 `repo-taboolib`。
      *
-     * WCPE 定制版（`X.Y.Z-wcpe.N`）只发布在 WCPE 私有仓库，上游 tabooproject 上是 404，
-     * 因此这里必须指向 wcpe，否则产物会带着一个取不到定制工件的地址出厂
-     * （Failed to download common-env-*.jar 后插件被禁用）。
-     *
-     * 写单个地址是安全的：common-env 的 `PrimitiveSettings.buildRepoList()` 会解析
-     * `repo-taboolib`（支持 `,`/`;` 分隔多地址）后**无条件追加**上游兜底仓库
-     * `https://repo.tabooproject.org/repository/releases`，而 `PrimitiveLoader.load()`
-     * 逐个仓库尝试、失败即回退下一个。所以运行期「wcpe 优先、上游兜底」始终成立。
+     * 独立分组的框架模块发布在 WCPE 仓库。运行期可以尝试多个仓库地址，
+     * 但不会因此切换模块的 Maven 分组。
      *
      * 注意：这个值**不能**当作构建期唯一的 Gradle 仓库 —— 见 {@link #repoTabooLibUpstream}。
      */
@@ -43,10 +42,10 @@ class Env {
     /**
      * WCPE 私有仓库在构建期接管的分组。
      *
-     * 只让 wcpe 参与 `io.izzel.taboolib` 的解析，避免它在自己缺失的工件上
+     * 只让 wcpe 参与框架分组的解析，避免它在自己缺失的工件上
      * 「命中 metadata 却不提供 jar」而截断其它分组的回退路径。
      */
-    String repoTabooLibGroup = "io.izzel.taboolib"
+    String repoTabooLibGroup = MODULE_GROUP
 
     /** Library 文件 */
     String fileLibs = "libraries"
@@ -96,20 +95,79 @@ class Env {
     /**
      * 共享 TabooLib 模式：TabooLib 模块不再内嵌进插件 jar（仅编译期可见），运行期由单独的
      * TabooLib 提供者插件（taboolib.* 原包名）提供；本插件代码对 taboolib.* 的引用也不重定位。
-     * 与 bundleModules（自打包）互斥：前者依赖外部提供者，后者自带一份。
+     *
+     * 默认启用。仅声明 `bundleModules = true` 且未显式设置本开关时，自动按自打包模式处理，
+     * 以兼容独立包/提供者工程；显式同时开启 sharedTabooLib 与 bundleModules 则报错。
      */
-    boolean sharedTabooLib = false
+    boolean sharedTabooLib = true
+
+    /** 是否由用户显式设置过共享开关，用于区分默认值与显式互斥配置。 */
+    private boolean sharedTabooLibExplicit = false
 
     boolean getSharedTabooLib() {
+        if (bundleModules && !sharedTabooLibExplicit) {
+            return false
+        }
         return sharedTabooLib
     }
 
     boolean isSharedTabooLib() {
-        return sharedTabooLib
+        return getSharedTabooLib()
     }
 
     void setSharedTabooLib(boolean value) {
         sharedTabooLib = value
+        sharedTabooLibExplicit = true
+    }
+
+    /**
+     * 共享失败回退内嵌：与 sharedTabooLib 搭配使用。
+     *
+     * 为 true 时产物按传统方式保留核心模块并在运行期补齐其余模块，生成的描述文件用 softdepend
+     * 而非 depend 引用提供者——没有提供者时插件自我托管正常运行（降级的是内存占用，
+     * 不是正确性）。注意 Paper 类解析「自身 jar 优先」的语义决定：即便提供者存在，
+     * 内嵌字节也必然优先，跨插件共享不会发生——本选项的意义是纯回退保障，不是共享。
+     *
+     * 为 false（默认）时产物是瘦消费者：不含框架字节，依赖提供者插件先加载，
+     * 生成的描述文件用 depend 强制加载顺序，运行期经 shared-compat 校验版本一致性。
+     */
+    boolean sharedTabooLibFallback = false
+
+    boolean getSharedTabooLibFallback() {
+        return sharedTabooLibFallback
+    }
+
+    boolean isSharedTabooLibFallback() {
+        return sharedTabooLibFallback
+    }
+
+    void setSharedTabooLibFallback(boolean value) {
+        sharedTabooLibFallback = value
+    }
+
+    /**
+     * 共享模式提供者插件名：瘦消费者生成的描述文件按此名字注入依赖声明
+     * （瘦产物 depend、回退产物 softdepend）。默认 TabooLib（对应官方/常见提供者插件名）。
+     */
+    String sharedTabooLibProviderName = 'TabooLib'
+
+    String getSharedTabooLibProviderName() {
+        return sharedTabooLibProviderName
+    }
+
+    void setSharedTabooLibProviderName(String value) {
+        sharedTabooLibProviderName = value
+    }
+
+    /** 只在解析依赖或打包时校验最终值，允许分多次配置环境。 */
+    void validatePackaging() {
+        boolean effectiveShared = getSharedTabooLib()
+        if (effectiveShared && bundleModules) {
+            throw new InvalidUserDataException('[TabooLib] sharedTabooLib 与 bundleModules 不能同时启用')
+        }
+        if (sharedTabooLibFallback && !effectiveShared) {
+            throw new InvalidUserDataException('[TabooLib] sharedTabooLibFallback 需要启用 sharedTabooLib')
+        }
     }
 
     /** 安装模块 */

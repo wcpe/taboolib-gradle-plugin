@@ -1,6 +1,7 @@
 package io.izzel.taboolib.gradle
 
 import io.izzel.taboolib.gradle.description.Platforms
+import org.gradle.api.GradleException
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.file.DuplicatesStrategy
@@ -42,7 +43,7 @@ class TabooLibPlugin implements Plugin<Project> {
         // 这里要区分两件事：
         // 1. 上游仓库必须存在且排在前面 —— NMS 平台工件（ink.ptms.core:v12004 等）只在
         //    上游发布，wcpe 上仅有 POM 而无 jar；
-        // 2. wcpe 仓库只负责 io.izzel.taboolib 分组的定制版模块（X.Y.Z-wcpe.N）。
+        // 2. wcpe 仓库只负责框架模块的独立分组。
         //
         // 顺序不能反：Gradle 在某个仓库拿到 metadata 后即认定 artifact 归属该仓库，
         // 不会回退到下一个。wcpe 放前面会让 NMS 依赖在「POM 命中、jar 404」处直接失败。
@@ -189,15 +190,21 @@ class TabooLibPlugin implements Plugin<Project> {
      */
     private static List taboolibModuleDependencies(Object dependencyHandler, TabooLibExtension tabooExt,
                                                    boolean api, boolean forTaboo) {
+        Env env = tabooExt.env
+        env.validatePackaging()
         String version = tabooExt.version.taboolib
         if (version == null) {
             return []
         }
-        return tabooExt.env.modules.findAll { String module ->
-            boolean inline = !tabooExt.env.sharedTabooLib && (api || tabooExt.env.bundleModules || (isCoreModule(module) && !tabooExt.subproject))
+        // 瘦消费者只编译可见；回退变体仍按传统方式内嵌核心模块。
+        boolean slim = env.sharedTabooLib && !env.sharedTabooLibFallback
+        // 仅自打包需要把隐式平台实现一起内嵌，其余模式仍由运行期按清单补齐。
+        def modules = env.bundleModules ? TabooLibRelocation.withPlatformImplementations(env.modules) : env.modules
+        return modules.findAll { String module ->
+            boolean inline = !slim && (api || env.bundleModules || (isCoreModule(module) && !tabooExt.subproject))
             return inline == forTaboo
         }.collect { String module ->
-            dependencyHandler.create("io.izzel.taboolib:${module}:${version}")
+            dependencyHandler.create("${Env.MODULE_GROUP}:${module}:${version}")
         }
     }
 
@@ -260,7 +267,7 @@ class TabooLibPlugin implements Plugin<Project> {
                 TabooLibRelocationSource source = relocationSource(project, tabooExt, task, api)
                 // 先按当前值填一次，让 `subproject` 等判定在配置期就能反映脚本已设置的部分；
                 // 若脚本稍后才设置，取值点的 [TabooLibRelocationSource.applyTo] 会再次覆盖。
-                source.applyTo(relocationConfiguration)
+                source.applyTo(relocationConfiguration, false)
 
                 // 排除选择器允许任务名缩写（如 `-x taboolibM`）。该判定只读 startParameter
                 // 与任务名集合，属于配置期常量，结果作为可缓存的布尔输入进入重定位配置。
@@ -314,46 +321,24 @@ class TabooLibPlugin implements Plugin<Project> {
         // 在配置期解析会迫使 Gradle 去配置上游子工程（曾实测触发「在配置期嵌套配置其它工程 →
         // kotlin.jvm 应用时 projectsEvaluated 非法上下文」而整构建失败）。
         // 因此这里另建一个只含 TabooLib 模块坐标的 detached configuration 来取 jar。
-        def configurations = project.configurations
         def dependencyHandler = project.dependencies
         def bundleModules = project.provider { environment.bundleModules }
         def sharedTabooLib = project.provider { environment.sharedTabooLib }
-        def bundledInits = project.provider {
-            Map<String, String> inits = new LinkedHashMap<>()
-            if (!environment.bundleModules) {
-                return inits
+        def bundledModules = project.configurations.detachedConfiguration()
+        bundledModules.transitive = false
+        bundledModules.dependencies.addAllLater(project.provider {
+            taboolibModuleDependencies(dependencyHandler, tabooExt, api, true)
+        })
+        // 任务输入、输出和末尾动作共用同一份入口清单。只在首次需要时解析，失败则中止打包。
+        def bundledInits = project.objects.mapProperty(String, String)
+        bundledInits.set(project.provider {
+            environment.validatePackaging()
+            if (!environment.bundleModules || versions.taboolib == null) {
+                return [:]
             }
-            String version = versions.taboolib
-            if (version == null) {
-                return inits
-            }
-            try {
-                def dependencies = environment.modules.collect { String module ->
-                    dependencyHandler.create("io.izzel.taboolib:${module}:${version}")
-                }
-                def files = configurations.detachedConfiguration(dependencies as org.gradle.api.artifacts.Dependency[]).files
-                files.each { File f ->
-                    if (f.name.endsWith(".jar")) {
-                        new java.util.zip.ZipFile(f).withCloseable { java.util.zip.ZipFile zf ->
-                            def entry = zf.getEntry("META-INF/taboolib/extra.properties")
-                            if (entry != null) {
-                                Properties props = new Properties()
-                                zf.getInputStream(entry).withCloseable { props.load(it) }
-                                String main = props.getProperty("main")
-                                String method = props.getProperty("main-method")
-                                if (main != null && method != null) {
-                                    main.split(",").each { String cls ->
-                                        if (!cls.trim().isEmpty()) inits.put(cls.trim(), method.trim())
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-            return inits
-        }
+            return readBundledInits(bundledModules.files)
+        })
+        bundledInits.finalizeValueOnRead()
 
         return new TabooLibRelocationSource(
                 api,
@@ -390,7 +375,9 @@ class TabooLibPlugin implements Plugin<Project> {
                 project.providers.provider { archiveLocation.get().asFile },
                 bundleModules,
                 bundledInits,
-                sharedTabooLib)
+                sharedTabooLib,
+                project.provider { environment.sharedTabooLibFallback },
+                project.provider { environment.sharedTabooLibProviderName })
     }
 
     /**
@@ -405,6 +392,38 @@ class TabooLibPlugin implements Plugin<Project> {
         } catch (Throwable ignored) {
             return null
         }
+    }
+
+    /** 没有入口文件的模块无需初始化；已声明的入口不能因读取失败或字段错误而被静默丢弃。 */
+    private static Map<String, String> readBundledInits(Set<File> files) {
+        Map<String, String> inits = new LinkedHashMap<>()
+        String path = 'META-INF/taboolib/extra.properties'
+        files.each { File file ->
+            try {
+                new java.util.zip.ZipFile(file).withCloseable { zip ->
+                    def entry = zip.getEntry(path)
+                    if (entry == null) {
+                        return
+                    }
+                    Properties properties = new Properties()
+                    zip.getInputStream(entry).withCloseable { properties.load(it) }
+                    String method = properties.getProperty('main-method')?.trim()
+                    def classes = properties.getProperty('main', '').split(',', -1).collect { it.trim() }
+                    if (!method || classes.any { it.isEmpty() }) {
+                        throw new GradleException("[TabooLib] ${file.name} 的 ${path} 必须声明非空的 main 和 main-method")
+                    }
+                    classes.each { String name ->
+                        String previous = inits.put(name, method)
+                        if (previous != null && previous != method) {
+                            throw new GradleException("[TabooLib] ${file.name} 的 ${path} 与已有初始化入口冲突：${name}")
+                        }
+                    }
+                }
+            } catch (IOException | IllegalArgumentException ex) {
+                throw new GradleException("[TabooLib] 无法读取 ${file.name} 的 ${path}", ex)
+            }
+        }
+        return inits
     }
 
     /**

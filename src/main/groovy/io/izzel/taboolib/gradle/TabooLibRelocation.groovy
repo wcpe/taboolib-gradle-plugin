@@ -67,6 +67,12 @@ class TabooLibRelocation implements Serializable {
 
     boolean sharedTabooLib
 
+    /** 共享失败回退内嵌：保留框架与模块字节，描述文件用 softdepend 引用提供者 */
+    boolean sharedTabooLibFallback
+
+    /** 共享模式提供者插件名（瘦产物 depend / 回退产物 softdepend 的注入目标） */
+    String sharedTabooLibProviderName = 'TabooLib'
+
     boolean enableLegacyDependencyResolver
 
     boolean enableIsolatedClassloader
@@ -121,6 +127,8 @@ class TabooLibRelocation implements Serializable {
                 bundleModules: bundleModules,
                 bundledInits: bundledInits == null ? null : bundledInits.collect { k, v -> [k, v] },
                 sharedTabooLib: sharedTabooLib,
+                sharedTabooLibFallback: sharedTabooLibFallback,
+                sharedTabooLibProviderName: sharedTabooLibProviderName,
                 enableLegacyDependencyResolver: enableLegacyDependencyResolver,
                 enableIsolatedClassloader: enableIsolatedClassloader,
                 disableOnSkippedVersion: disableOnSkippedVersion,
@@ -159,8 +167,39 @@ class TabooLibRelocation implements Serializable {
         if (skipPlatformFile || subproject || !enabled || excluded) {
             return [:]
         }
+        injectSharedProviderDependency()
         return Platforms.values().findAll { modules.contains(it.module) }.collectEntries {
             [(it.file): it.builder.build(pluginDescription, projectName, projectGroup, projectVersion, skipTabooLibRelocate)]
+        }
+    }
+
+    /**
+     * 共享模式依赖注入：把对提供者插件的依赖声明并入插件描述。
+     *
+     * Paper 的类解析顺序（父级 → 自身 jar → 插件组）决定：
+     * 瘦消费者（不含框架字节）在提供者加载之前实例化必然 NoClassDefFoundError，
+     * 必须用 depend 强制加载顺序；回退变体自带核心引导、可自行下载其余模块，
+     * 用 softdepend 仅为确定性（有提供者时先加载它，行为更一致）。
+     *
+     * 注入幂等（按名字查重），用户显式声明过同名依赖时尊重用户配置不重复注入。
+     */
+    private void injectSharedProviderDependency() {
+        if (!sharedTabooLib || pluginDescription == null) {
+            return
+        }
+        String provider = (sharedTabooLibProviderName ?: 'TabooLib').trim()
+        if (provider.isEmpty()) {
+            return
+        }
+        boolean exists = pluginDescription.dep.dependencies.any { it.name == provider }
+        if (exists) {
+            return
+        }
+        def dep = pluginDescription.dep.name(provider)
+        // 回退内嵌变体自我托管能力完整，提供者缺席也能运行：softdepend；
+        // 瘦消费者没有提供者必然类链接失败：depend（默认语义，不设 optional）
+        if (sharedTabooLibFallback) {
+            dep.optional(true)
         }
     }
 
@@ -383,14 +422,19 @@ class TabooLibRelocation implements Serializable {
         out.write((int) ((v >>> 24) & 0xff))
     }
 
-    byte[] buildEnv() {
-        def modulesSet = new TreeSet<String>(modules)
-        // 平台实现
-        Platforms.values().each { p ->
-            if (p.module in modulesSet && p.hasImpl) {
-                modulesSet += p.module + "-impl"
+    /** 自打包依赖与运行期清单共用同一补全规则，保留声明顺序且不修改用户的模块集合。 */
+    static Set<String> withPlatformImplementations(Set<String> selected) {
+        def result = new LinkedHashSet<String>(selected)
+        Platforms.values().each { platform ->
+            if (platform.hasImpl && selected.contains(platform.module)) {
+                result.add(platform.module + '-impl')
             }
         }
+        return result
+    }
+
+    byte[] buildEnv() {
+        def modulesSet = new TreeSet<String>(withPlatformImplementations(modules))
         modulesSet.removeIf { i -> i.startsWith("common") }
         def file = Builder.startBukkitFile()
         file.addAll([
@@ -405,19 +449,28 @@ class TabooLibRelocation implements Serializable {
                 "disable-on-skipped-version=" + disableOnSkippedVersion,
                 "disable-on-unsupported-version=" + disableOnUnsupportedVersion,
                 "disable-when-primitive-loader-error=" + disableWhenPrimitiveLoaderError,
-                // 自打包模式：模块已内嵌进插件 jar，运行期不再下载；共享模式：模块由外部提供者插件提供
-                "module=" + ((bundleModules || sharedTabooLib) ? "" : modulesSet.join(','))
+                // 自打包模式：模块已内嵌进插件 jar，运行期不再下载。
+                // 共享模式（瘦消费者）必须保留模块清单：共享框架下 PrimitiveSettings 全局只读
+                // 提供者 jar 的配置，消费者的模块声明靠运行期模块补全机制（ensurePluginModules）
+                // 按自己 jar 的这份清单兜底加载——清空它等于让消费者的额外模块静默缺失。
+                "module=" + (bundleModules ? "" : modulesSet.join(',')),
+                // 自打包提供者内嵌模块登记：共享框架下消费者按此清单跳过已内嵌模块，
+                // 不再为探测这些模块而下载同名 JAR。
+                "bundled-modules=" + (bundleModules ? modulesSet.join(',') : "")
         ])
         return file.join('\n').getBytes(StandardCharsets.UTF_8)
     }
 
     /**
      * 共享模式下为插件生成的主类全名（继承 taboolib.platform.BukkitPlugin，放在本插件 jar 内）。
+     * 组名为空（未设置 group 的最小工程）时不能拼出前导点——那会产生非法类名，
+     * Paper 加载时直接反射失败。
      */
     String sharedMainClass() {
         String name = pluginDescription?.name ?: projectName
         String simple = (name ?: 'Plugin').replaceAll('[^A-Za-z0-9_]', '_')
-        return projectGroup + '.' + simple + 'Plugin'
+        String group = (projectGroup ?: '').trim()
+        return group.isEmpty() ? simple + 'Plugin' : group + '.' + simple + 'Plugin'
     }
 
     /**

@@ -6,11 +6,16 @@ import org.gradle.testkit.runner.TaskOutcome;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import javax.tools.JavaCompiler;
+import javax.tools.ToolProvider;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Properties;
 import java.util.UUID;
+import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import java.util.jar.JarOutputStream;
 
 /** 通过真实插件与依赖子工程验证缓存，不依赖测试框架或远端业务依赖。 */
 public final class TabooLibCacheFunctionalTest {
@@ -18,6 +23,10 @@ public final class TabooLibCacheFunctionalTest {
     public static void main(String[] args) throws Exception {
         Path root = new File(args[0]).toPath().resolve(UUID.randomUUID().toString());
         Files.createDirectories(root);
+        if (args.length > 1 && "shared-ioc".equals(args[1])) {
+            requireSharedExternalIocPackaging(root);
+            return;
+        }
         requireLateArchiveCustomization(root);
         requireExplicitExternalInJar(root);
         requireInPlaceRewrite(root);
@@ -26,6 +35,7 @@ public final class TabooLibCacheFunctionalTest {
         requireEarlyJarRealization(root, args[0]);
         requireSubprojectLeanPath(root, args[0]);
         requireConfigureOnDemand(root, args[0]);
+        requireSharedExternalIocPackaging(root);
         write(root, "settings.gradle", "rootProject.name = 'cache-fixture'\ninclude 'library'\n"
                 + "buildCache { local { directory = file('local-build-cache') } }\n");
         write(root, "gradle.properties", "org.gradle.jvmargs=-Xmx512m\norg.gradle.workers.max=2\n");
@@ -252,7 +262,7 @@ public final class TabooLibCacheFunctionalTest {
     }
 
     private static String lateArchiveBuildScript(String description, String explicitInput) {
-        return "plugins { id 'java-library'; id 'io.izzel.taboolib' }\n"
+        return "plugins { id 'java-library'; id 'top.wcpe.taboolib' }\n"
                 + "group = 'fixture'; version = '1.0'\n"
                 // 插件先填充默认值；不读取兼容任务 getter / jar inputs，避免观察动作掩盖问题。
                 + "def earlyJar = tasks.named('jar').get()\n"
@@ -268,9 +278,17 @@ public final class TabooLibCacheFunctionalTest {
                 + "configurations.compileOnly.dependencies.clear()\n";
     }
 
+    /** 离线环境可直接指定已解压的 Gradle 发行目录，否则仍按原版本验证项目隔离。 */
+    private static GradleRunner isolatedRunner(Path root) {
+        GradleRunner runner = GradleRunner.create().withProjectDir(root.toFile()).withPluginClasspath();
+        String home = System.getenv("TABOOLIB_TEST_GRADLE_HOME");
+        return home == null || home.trim().isEmpty()
+                ? runner.withGradleVersion("9.5.0")
+                : runner.withGradleInstallation(new File(home));
+    }
+
     private static BuildResult runStrictArchive(Path root) throws Exception {
-        BuildResult result = GradleRunner.create().withProjectDir(root.toFile())
-                .withGradleVersion("9.5.0").withPluginClasspath()
+        BuildResult result = isolatedRunner(root)
                 .withArguments("jar", "--configuration-cache", "--configuration-cache-problems=fail",
                         "-Dorg.gradle.unsafe.isolated-projects=true", "--no-build-cache", "--offline", "--stacktrace", "--console=plain")
                 .build();
@@ -355,7 +373,7 @@ public final class TabooLibCacheFunctionalTest {
     }
 
     private static String isolatedDeleteCodeBuildScript(boolean expected, String childExtra, boolean earlyJar) {
-        return "plugins { id 'java-library'; id 'io.izzel.taboolib' }\n"
+        return "plugins { id 'java-library'; id 'top.wcpe.taboolib' }\n"
                 // 显式设置本地身份，避免 group/version 缺省继承造成不相关的父项目查询。
                 + "group = 'fixture'; version = '1.0'\n"
                 + "class DeleteCodeEvidence implements org.gradle.api.Action<org.gradle.api.Task>, java.io.Serializable {\n"
@@ -394,8 +412,7 @@ public final class TabooLibCacheFunctionalTest {
         arguments[6] = "--stacktrace";
         arguments[7] = "--console=plain";
         System.arraycopy(extraArguments, 0, arguments, 8, extraArguments.length);
-        BuildResult result = GradleRunner.create().withProjectDir(root.toFile())
-                .withGradleVersion("9.5.0").withPluginClasspath().withArguments(arguments).build();
+        BuildResult result = isolatedRunner(root).withArguments(arguments).build();
         Files.write(root.resolve("run-" + System.nanoTime() + ".log"), result.getOutput().getBytes(StandardCharsets.UTF_8));
         return result;
     }
@@ -429,6 +446,30 @@ public final class TabooLibCacheFunctionalTest {
         }
     }
 
+    /** 判断插件描述文件的指定顶层依赖列表是否包含目标插件名。 */
+    private static boolean hasYamlDependency(String yaml, String node, String dependency) {
+        boolean inNode = false;
+        for (String line : yaml.split("\\R")) {
+            String trimmed = line.trim();
+            if (!line.isEmpty() && !Character.isWhitespace(line.charAt(0)) && trimmed.endsWith(":")) {
+                inNode = trimmed.equals(node + ":");
+                continue;
+            }
+            if (!inNode || !trimmed.startsWith("-")) {
+                continue;
+            }
+            String value = trimmed.substring(1).trim();
+            if (value.length() >= 2 && ((value.startsWith("'") && value.endsWith("'"))
+                    || (value.charAt(0) == 34 && value.charAt(value.length() - 1) == 34))) {
+                value = value.substring(1, value.length() - 1);
+            }
+            if (dependency.equals(value)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * 固定构建期仓库的两个不变量，防止再次把上游仓库从列表里挤掉。
      *
@@ -441,7 +482,7 @@ public final class TabooLibCacheFunctionalTest {
         Path root = parent.resolve("repo-order-fixture");
         Files.createDirectories(root);
         write(root, "settings.gradle", "rootProject.name = 'repo-order-fixture'\n");
-        write(root, "build.gradle", "plugins { id 'java-library'; id 'io.izzel.taboolib' }\n"
+        write(root, "build.gradle", "plugins { id 'java-library'; id 'top.wcpe.taboolib' }\n"
                 + "group = 'fixture'; version = '1.0'\n"
                 + "taboolib { version { taboolib = null; coroutines = null } }\n"
                 + "afterEvaluate { configurations.compileOnly.dependencies.clear() }\n"
@@ -486,9 +527,9 @@ public final class TabooLibCacheFunctionalTest {
         require(wcpeIndex >= 0, "构建期缺失 wcpe 仓库（定制版模块只在 wcpe 发布）：" + lines, result);
         require(upstreamIndex < wcpeIndex,
                 "上游仓库必须排在 wcpe 之前，否则 NMS 依赖会在 wcpe 的 POM 命中处直接失败：" + lines, result);
-        require(lines.get(wcpeIndex).contains("io.izzel.taboolib"),
-                "wcpe 仓库必须限定到 io.izzel.taboolib 分组，避免截断其它分组的回退：" + lines, result);
-        require(!lines.get(upstreamIndex).contains("io.izzel.taboolib"),
+        require(lines.get(wcpeIndex).endsWith("GROUPS=[top.wcpe.taboolib]"),
+                "wcpe 仓库必须限定到 top.wcpe.taboolib 分组，避免截断其它分组的回退：" + lines, result);
+        require(lines.get(upstreamIndex).endsWith("GROUPS=[]"),
                 "上游仓库不应被分组过滤，否则上游工件不可达：" + lines, result);
     }
 
@@ -504,7 +545,7 @@ public final class TabooLibCacheFunctionalTest {
         Path root = parent.resolve("early-jar-fixture");
         Files.createDirectories(root);
         write(root, "settings.gradle", "rootProject.name = 'early-jar-fixture'\ninclude 'library'\n");
-        write(root, "build.gradle", "plugins { id 'java-library'; id 'io.izzel.taboolib' }\n"
+        write(root, "build.gradle", "plugins { id 'java-library'; id 'top.wcpe.taboolib' }\n"
                 + "group = 'fixture'; version = '1.0'\n"
                 // 关键：在 taboolib { } 之前提前实例化 jar
                 + "tasks.jar { manifest { attributes('X-Early': 'yes') } }\n"
@@ -543,7 +584,7 @@ public final class TabooLibCacheFunctionalTest {
         Path root = parent.resolve("subproject-fixture");
         Files.createDirectories(root);
         write(root, "settings.gradle", "rootProject.name = 'subproject-fixture'\n");
-        write(root, "build.gradle", "plugins { id 'java-library'; id 'io.izzel.taboolib' }\n"
+        write(root, "build.gradle", "plugins { id 'java-library'; id 'top.wcpe.taboolib' }\n"
                 + "group = 'fixture'; version = '1.0'\n"
                 + "taboolib {\n"
                 + "    subproject = true\n"
@@ -591,7 +632,7 @@ public final class TabooLibCacheFunctionalTest {
         write(root, "settings.gradle", "rootProject.name = 'cod-fixture'\ninclude 'other'\n");
         write(root, "gradle.properties", "org.gradle.configureondemand=true\norg.gradle.jvmargs=-Xmx512m\n");
         write(root, "build.gradle",
-                "plugins { id 'java-library'; id 'io.izzel.taboolib' }\n"
+                "plugins { id 'java-library'; id 'top.wcpe.taboolib' }\n"
                         + "group = 'fixture'; version = '1.0'\n"
                         + "taboolib {\n"
                         + "    env { install('platform-bukkit') }\n"
@@ -600,7 +641,7 @@ public final class TabooLibCacheFunctionalTest {
                         + "}\n"
                         + "afterEvaluate { configurations.compileOnly.dependencies.clear() }\n");
         // other 也应用插件：CoD 下它不被请求，插件仍不得对它注册求值钩子
-        write(root, "other/build.gradle", "plugins { id 'java-library'; id 'io.izzel.taboolib' }\n"
+        write(root, "other/build.gradle", "plugins { id 'java-library'; id 'top.wcpe.taboolib' }\n"
                 + "group = 'fixture'; version = '1.0'\n"
                 + "taboolib { version { taboolib = null; coroutines = null; skipKotlinRelocate = true; skipTabooLibRelocate = true } }\n"
                 + "afterEvaluate { configurations.compileOnly.dependencies.clear() }\n");
@@ -611,8 +652,234 @@ public final class TabooLibCacheFunctionalTest {
                 "按需配置下不应出现 afterEvaluate 上下文异常", result);
     }
 
+    private enum Packaging { ORDINARY, SLIM, FALLBACK, STANDALONE, PROVIDER, DEFAULT_SHARED }
+
+    /** 各模式下用户声明的外部 IOC 均应保留，只有框架模块的打包和重定位策略不同。 */
+    private static void requireSharedExternalIocPackaging(Path parent) throws Exception {
+        Path repository = parent.resolve("shared-external-ioc-repository");
+        writeExternalIocMavenArtifact(repository);
+        for (Packaging mode : Packaging.values()) {
+            requireSharedExternalIocVariant(parent, repository, mode);
+        }
+        requireInvalidMode(parent, repository, "conflicting-modes", "sharedTabooLib = true; bundleModules = true", "bundleModules");
+        requireInvalidMode(parent, repository, "orphan-fallback", "sharedTabooLib = false; sharedTabooLibFallback = true", "sharedTabooLibFallback");
+    }
+
+    private static void requireInvalidMode(Path parent, Path repository, String name, String options, String conflicting) throws Exception {
+        Path root = parent.resolve(name);
+        write(root, "settings.gradle", "rootProject.name = '" + name + "'\n");
+        write(root, "build.gradle", "plugins { id 'java'; id 'top.wcpe.taboolib' }\n"
+                + "repositories.clear()\nrepositories { maven { url = uri('" + repository.toUri() + "') } }\n"
+                + "taboolib {\n"
+                + "    env { modules.clear(); install('platform-bukkit'); " + options + " }\n"
+                + "    version { taboolib = '6.4.0'; coroutines = null }\n"
+                + "}\n");
+        BuildResult failure = GradleRunner.create().withProjectDir(root.toFile()).withPluginClasspath()
+                .withArguments("jar", "--offline", "--console=plain").buildAndFail();
+        // 单独匹配开关名，避免把 sharedTabooLibFallback 的前缀误判为 sharedTabooLib。
+        require(java.util.regex.Pattern.compile("\\bsharedTabooLib\\b").matcher(failure.getOutput()).find()
+                        && failure.getOutput().contains(conflicting),
+                "非法组合应报告 sharedTabooLib 和 " + conflicting, failure);
+    }
+
+    private static void requireSharedExternalIocVariant(Path parent, Path repository, Packaging mode) throws Exception {
+        String name = "external-ioc-" + mode.name().toLowerCase(java.util.Locale.ROOT);
+        boolean shared = mode == Packaging.SLIM || mode == Packaging.FALLBACK || mode == Packaging.DEFAULT_SHARED;
+        boolean bundled = mode == Packaging.STANDALONE || mode == Packaging.PROVIDER;
+        boolean originalPackage = shared || mode == Packaging.PROVIDER;
+        String providerNode = shared ? (mode == Packaging.FALLBACK ? "softdepend" : "depend") : null;
+        Path root = parent.resolve(name);
+        Files.createDirectories(root);
+        write(root, "settings.gradle", "rootProject.name = '" + name + "'\n");
+        write(root, "gradle.properties", "org.gradle.jvmargs=-Xmx512m\norg.gradle.workers.max=2\n");
+        String repositoryUri = repository.toUri().toString();
+        write(root, "build.gradle",
+                "plugins { id 'java'; id 'top.wcpe.taboolib' }\n"
+                        + "group = 'fixture'; version = '1.0'\n"
+                        + "repositories.clear()\nrepositories { maven { url = uri('" + repositoryUri + "') } }\n"
+                        + "dependencies { taboo 'top.wcpe.taboolib.ioc:taboolib-ioc:1.0' }\n"
+                        // 只排除无关的第三方库，保留插件注入的编译和测试依赖。
+                        + "configurations.compileClasspath.exclude group: 'com.mojang', module: 'datafixerupper'\n"
+                        + "taboolib {\n"
+                        + "    relocate 'top.wcpe.taboolib.ioc', 'fixture.relocated.ioc'\n"
+                        + (mode == Packaging.DEFAULT_SHARED
+                        ? "    env { modules.clear(); install('platform-bukkit', 'fixture-module') }\n"
+                        : "    env { modules.clear(); install('platform-bukkit', 'fixture-module'); sharedTabooLib = " + shared
+                        + "; sharedTabooLibFallback = " + (mode == Packaging.FALLBACK) + "; bundleModules = " + bundled + " }\n")
+                        + "    version { taboolib = '6.4.0'; coroutines = null; skipKotlinRelocate = true"
+                        + (mode == Packaging.PROVIDER ? "; skipTabooLibRelocate = true" : "") + " }\n"
+                        + "    description { desc('外部 IOC 边界：" + name + "') }\n"
+                        + "}\n"
+                        + "tasks.register('verifyTestRuntime', JavaExec) {\n"
+                        + "    classpath = sourceSets.test.runtimeClasspath\n"
+                        + "    mainClass.set('fixture.VerifyTestRuntime')\n"
+                        + "}\n");
+        write(root, "src/main/java/fixture/Consumer.java",
+                "package fixture; public class Consumer extends taboolib.platform.BukkitPlugin {\n"
+                        + "    public void start() { taboolib.module.fixture.Entry.init(); }\n}\n");
+        write(root, "src/test/java/fixture/VerifyTestRuntime.java",
+                "package fixture; public class VerifyTestRuntime { public static void main(String[] args) {\n"
+                        + "    taboolib.module.fixture.Entry.init(); new Consumer().start();\n} }\n");
+
+        BuildResult result = run(root, "jar", "verifyTestRuntime");
+        requireOutcome(result, ":verifyTestRuntime", TaskOutcome.SUCCESS);
+        Path jar = root.resolve("build/libs/" + name + "-1.0.jar");
+        String relocated = "fixture/relocated/ioc/bean/BeanContainer.class";
+        String original = "top/wcpe/taboolib/ioc/bean/BeanContainer.class";
+        try (JarFile file = new JarFile(jar.toFile())) {
+            requireJarEntry(file, relocated);
+            if (file.getJarEntry(original) != null) {
+                throw new AssertionError("用户声明的 relocate 未作用于外部 IOC 类：" + name);
+            }
+            requireJarEntry(file, "fixture/Consumer.class");
+            requireFrameworkClass(file, "taboolib/platform/BukkitPlugin.class", mode != Packaging.SLIM && mode != Packaging.DEFAULT_SHARED, originalPackage, result);
+            requireFrameworkClass(file, "taboolib/platform/impl/BukkitPlatform.class", bundled, originalPackage, result);
+            requireFrameworkClass(file, "taboolib/module/fixture/Entry.class", bundled, originalPackage, result);
+            Properties version = readJarProperties(file, "version");
+            require("6.4.0".equals(version.getProperty("taboolib"))
+                            && Boolean.toString(originalPackage).equals(version.getProperty("skip-taboolib-relocate")),
+                    "框架版本或重定位开关不正确：" + name, result);
+            Properties env = readJarProperties(file, "env");
+            String modules = "fixture-module,platform-bukkit,platform-bukkit-impl";
+            require((bundled ? "" : modules).equals(env.getProperty("module"))
+                            && (bundled ? modules : "").equals(env.getProperty("bundled-modules")),
+                    "下载与内嵌模块清单不正确：" + name + " " + env, result);
+            if (bundled) {
+                Properties inits = readJarProperties(file, "bundled");
+                require(inits.size() == 2 && "init".equals(inits.getProperty("module.fixture.Entry"))
+                                && "init".equals(inits.getProperty("platform.impl.BukkitPlatform")),
+                        "内嵌模块的初始化入口不正确：" + name + " " + inits, result);
+            } else {
+                require(file.getJarEntry("META-INF/taboolib/bundled.properties") == null,
+                        "非内嵌模式不应生成初始化清单：" + name, result);
+            }
+            String pluginYml = readJarText(file, "plugin.yml");
+            String expectedMain = shared
+                    ? "fixture." + name.replaceAll("[^A-Za-z0-9_]", "_") + "Plugin"
+                    : (originalPackage ? "" : "fixture.") + "taboolib.platform.BukkitPlugin";
+            requireJarEntry(file, expectedMain.replace('.', '/') + ".class");
+            require(pluginYml.contains("main: " + expectedMain), "外部 IOC 夹具的 plugin.yml 主类不正确：" + name, result);
+            if (providerNode == null) {
+                require(!hasYamlDependency(pluginYml, "depend", "TabooLib")
+                                && !hasYamlDependency(pluginYml, "softdepend", "TabooLib"),
+                        "非共享模式不应注入 TabooLib 提供者依赖：" + name, result);
+            } else {
+                String otherNode = providerNode.equals("depend") ? "softdepend" : "depend";
+                require(hasYamlDependency(pluginYml, providerNode, "TabooLib")
+                                && !hasYamlDependency(pluginYml, otherNode, "TabooLib"),
+                        "共享模式应只声明 " + providerNode + " TabooLib 提供者依赖：" + name, result);
+            }
+            require(!pluginYml.contains("top.wcpe.taboolib.ioc") && !pluginYml.contains("taboolib-ioc"),
+                    "外部 IOC 构件不应被当作 plugin.yml 提供者依赖：" + name, result);
+        }
+    }
+
+    private static void requireFrameworkClass(JarFile file, String path, boolean bundled, boolean original, BuildResult result) {
+        require((file.getJarEntry(path) != null) == (bundled && original)
+                        && (file.getJarEntry("fixture/" + path) != null) == (bundled && !original),
+                "框架类的内嵌或重定位不正确：" + file.getName() + " " + path, result);
+    }
+
+    private static Properties readJarProperties(JarFile file, String name) throws Exception {
+        Properties properties = new Properties();
+        properties.load(new java.io.StringReader(readJarText(file, "META-INF/taboolib/" + name + ".properties")));
+        return properties;
+    }
+
+    /** 本地仓库只提供新分组的框架构件，分别模拟没有入口的平台和有入口的可选模块。 */
+    private static void writeExternalIocMavenArtifact(Path repository) throws Exception {
+        writeExternalMavenArtifact(repository, "top.wcpe.taboolib.ioc", "taboolib-ioc", "1.0",
+                "top.wcpe.taboolib.ioc.bean.BeanContainer", null);
+        writeExternalMavenArtifact(repository, "top.wcpe.taboolib", "platform-bukkit", "6.4.0",
+                "taboolib.platform.BukkitPlugin", null);
+        // 消费者仅声明平台，由打包模式补全其实现，类和初始化入口都必须随之内嵌。
+        writeExternalMavenArtifact(repository, "top.wcpe.taboolib", "platform-bukkit-impl", "6.4.0",
+                "taboolib.platform.impl.BukkitPlatform", "main=platform.impl.BukkitPlatform\nmain-method=init\n");
+        writeExternalMavenArtifact(repository, "top.wcpe.taboolib", "fixture-module", "6.4.0",
+                "taboolib.module.fixture.Entry", "main=module.fixture.Entry\nmain-method=init\n");
+    }
+
+    private static void writeExternalMavenArtifact(Path repository, String group, String artifact, String version,
+                                                   String className, String extra) throws Exception {
+        String groupPath = group.replace('.', '/');
+        String artifactPath = groupPath + "/" + artifact + "/" + version + "/" + artifact + "-" + version;
+        Path jarPath = repository.resolve(artifactPath + ".jar");
+        Files.createDirectories(jarPath.getParent());
+        try (JarOutputStream output = new JarOutputStream(Files.newOutputStream(jarPath))) {
+            JarEntry entry = new JarEntry(className.replace('.', '/') + ".class");
+            entry.setTime(0L);
+            output.putNextEntry(entry);
+            output.write(compileMinimalClass(repository, className));
+            output.closeEntry();
+            if (extra != null) {
+                JarEntry metadata = new JarEntry("META-INF/taboolib/extra.properties");
+                metadata.setTime(0L);
+                output.putNextEntry(metadata);
+                output.write(extra.getBytes(StandardCharsets.UTF_8));
+                output.closeEntry();
+            }
+        }
+        write(repository, artifactPath + ".pom",
+                "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">"
+                        + "<modelVersion>4.0.0</modelVersion>"
+                        + "<groupId>" + group + "</groupId>"
+                        + "<artifactId>" + artifact + "</artifactId><version>" + version + "</version>"
+                        + "</project>\n");
+    }
+
+    /** 使用 JDK 编译器生成真实 Java 8 类，避免手写常量池掩盖类路径断言。 */
+    private static byte[] compileMinimalClass(Path repository, String className) throws Exception {
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler == null) {
+            throw new AssertionError("功能夹具需要完整 JDK 编译器");
+        }
+        int separator = className.lastIndexOf('.');
+        String packageName = separator < 0 ? "" : className.substring(0, separator);
+        String simpleName = separator < 0 ? className : className.substring(separator + 1);
+        Path root = Files.createTempDirectory(repository, "taboolib-functional-compiler-");
+        try {
+            String sourceName = "src/" + className.replace('.', '/') + ".java";
+            String source = (packageName.isEmpty() ? "" : "package " + packageName + ";\n")
+                    + "public class " + simpleName + " { public static void init() {} }\n";
+            write(root, sourceName, source);
+            Path classes = root.resolve("classes");
+            Files.createDirectories(classes);
+            int exit = compiler.run(null, null, null, "-source", "8", "-target", "8", "-d",
+                    classes.toString(), root.resolve(sourceName).toString());
+            if (exit != 0) {
+                throw new AssertionError("无法编译本地 Maven 夹具类：" + className);
+            }
+            return Files.readAllBytes(classes.resolve(className.replace('.', '/') + ".class"));
+        } finally {
+            try (java.util.stream.Stream<Path> paths = Files.walk(root)) {
+                paths.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                    try {
+                        Files.deleteIfExists(path);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        }
+    }
+
+    private static String readJarText(JarFile file, String name) throws Exception {
+        JarEntry entry = file.getJarEntry(name);
+        if (entry == null) {
+            throw new AssertionError("JAR 缺少条目：" + name);
+        }
+        try (java.io.InputStream input = file.getInputStream(entry);
+             java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream()) {
+            byte[] buffer = new byte[8192];
+            int size;
+            while ((size = input.read(buffer)) != -1) {
+                output.write(buffer, 0, size);
+            }
+            return new String(output.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
     private static String buildScript(String description, String classifier) {
-        return "plugins { id 'java-library'; id 'io.izzel.taboolib' }\n"
+        return "plugins { id 'java-library'; id 'top.wcpe.taboolib' }\n"
                 + "group = 'fixture'; version = '1.0'\n"
                 + "taboolib {\n"
                 + "    " + classifier + "\n"

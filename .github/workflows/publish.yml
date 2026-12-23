@@ -1,13 +1,10 @@
 name: 发布到 WCPE Maven 仓库
 
-# 触发：推送「版本号 tag」时发布。tag 必须与 gradle.properties 的 version 完全一致
-# （例如 gradle.properties 中 version=2.0.38-wcpe.1 时，打同名 tag 2.0.38-wcpe.1 并推送），
-# 校验不通过会直接失败，避免误发版；main 的验证由 ci.yml 执行，不自动发布。
+# 仅推送版本标签时发布，去掉 v 后即 Maven 版本号。
 on:
   push:
     tags:
-      - '*'
-  workflow_dispatch: {}
+      - 'v*'
 
 # 同一 tag 的发布串行排队，避免并发互相覆盖
 concurrency:
@@ -15,36 +12,49 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  version:
+    if: github.event.deleted == false
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: 从发布标签提取版本
+        id: tag
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          number='(0|[1-9][0-9]*)'
+          part="(${number}|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
+          pattern="^v${number}\.${number}\.${number}(-${part}(\.${part})*)?$"
+          if [[ $GITHUB_REF_TYPE != tag || ! $GITHUB_REF_NAME =~ $pattern ]]; then
+            echo '::error::仅接受 vX.Y.Z 或带预发布标识的版本标签，例如 v3.0.0-rc.1。'
+            exit 1
+          fi
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
   validate:
     name: 发布前验证
+    needs: version
     uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
     permissions:
       contents: read
 
   publish:
-    needs: validate
+    needs: [version, validate]
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
         with:
-          # 仅需 HEAD 即可读取 gradle.properties 的版本号
-          fetch-depth: 1
-
-      - name: 校验版本号与 tag 一致
-        env:
-          REF: ${{ github.ref }}
-        run: |
-          set -euo pipefail
-          tag="${REF#refs/tags/}"
-          base="$(grep -E '^version=' gradle.properties | head -1 | cut -d= -f2 | tr -d '[:space:]')"
-          if [ "${tag}" != "${base}" ]; then
-            echo "::error::发布失败：tag 为 ${tag}，gradle.properties 版本为 ${base}，两者不一致。请先更新 gradle.properties 再打同名 tag。"
-            exit 1
-          fi
-          echo "版本校验通过：${tag}"
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: 配置 JDK 17
         uses: actions/setup-java@v4
@@ -57,17 +67,42 @@ jobs:
       - name: 授予 gradlew 执行权限
         run: chmod +x ./gradlew
 
+      - name: 生成插件实现与标记 POM
+        run: >-
+          ./gradlew generatePomFileForPluginMavenPublication generatePomFileForTaboolibPluginMarkerMavenPublication
+          -Pversion="$VERSION" --no-daemon --console=plain --stacktrace
+
+      - name: 校验插件实现、标记及标记依赖坐标
+        shell: python
+        run: |
+          import os
+          import xml.etree.ElementTree as ET
+
+          def coordinates(node):
+              return tuple(node.findtext(f'{{*}}{field}') for field in ('groupId', 'artifactId', 'version'))
+
+          version = os.environ['VERSION']
+          implementation = ('top.wcpe.taboolib', 'taboolib-gradle-plugin', version)
+          marker = ('top.wcpe.taboolib', 'top.wcpe.taboolib.gradle.plugin', version)
+          for publication, expected in [('pluginMaven', implementation), ('taboolibPluginMarkerMaven', marker)]:
+              pom = ET.parse(f'build/publications/{publication}/pom-default.xml')
+              actual = coordinates(pom)
+              if actual != expected:
+                  raise SystemExit(f'{publication} 发布坐标错误：{actual}，应为 {expected}')
+              if expected == marker:
+                  dependencies = [coordinates(dep) for dep in pom.findall('{*}dependencies/{*}dependency')]
+                  if dependencies != [implementation]:
+                      raise SystemExit(f'标记依赖错误：{dependencies}，应仅依赖 {implementation}')
+
       - name: 发布到 WCPE Maven 仓库
         env:
           # Gradle 会把 ORG_GRADLE_PROJECT_xxx 环境变量映射为工程属性 xxx，
           # 对应 build.gradle.kts 里的 findProperty("wcpeUsername" / "wcpePassword")
           ORG_GRADLE_PROJECT_wcpeUsername: ${{ secrets.WCPE_USERNAME }}
           ORG_GRADLE_PROJECT_wcpePassword: ${{ secrets.WCPE_PASSWORD }}
-        run: ./gradlew publish --no-daemon --console=plain --stacktrace
+        run: ./gradlew publish -Pversion="$VERSION" --no-daemon --console=plain --stacktrace
 
-  # Maven 发布成功后，再发布 GitHub Release：
-  # 以「上游版本 + wcpe 修订号」的 tag（与 gradle.properties 一致）标记为仓库最新发布，
-  # 正文按提交类型（Conventional Commits）归纳上一发布至当前的中文变更日志。
+  # Maven 发布成功后，复用触发本次发布的标签生成 GitHub Release。
   release:
     needs: publish
     runs-on: ubuntu-latest
@@ -82,16 +117,13 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: 生成版本号与变更日志
+      - name: 生成变更日志
         id: notes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-
-          # 版本号直接使用 gradle.properties 的 version（Debian 式：上游版本 + wcpe 修订号，如 2.0.38-wcpe.1）
-          tag="$(grep -E '^version=' gradle.properties | head -1 | cut -d= -f2 | tr -d '[:space:]')"
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          tag="$GITHUB_REF_NAME"
 
           # 上一发布：取仓库当前「最新 Release」的 tag 作为变更日志起点；首次发布则无
           prev_tag="$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName --jq '.tagName' 2>/dev/null || true)"
@@ -159,21 +191,20 @@ jobs:
 
           echo "notes_file=${notes}" >> "$GITHUB_OUTPUT"
 
-      - name: 创建 Release 并标记为最新
+      - name: 为已有标签创建或更新 Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NOTES_FILE: ${{ steps.notes.outputs.notes_file }}
         run: |
           set -euo pipefail
-          tag="${{ steps.notes.outputs.tag }}"
-          notes_file="${{ steps.notes.outputs.notes_file }}"
-          # 同一提交重跑时幂等：已存在则仅更新正文，否则只为已验证的现有 tag 创建 Release。
-          if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release edit "${tag}" --repo "${GITHUB_REPOSITORY}" --notes-file "${notes_file}" --latest
+          tag="$GITHUB_REF_NAME"
+          flag=--latest
+          if [[ $tag == *-* ]]; then
+            flag=--prerelease
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --notes-file "$NOTES_FILE" "$flag"
           else
-            gh release create "${tag}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --verify-tag \
-              --title "${tag}" \
-              --notes-file "${notes_file}" \
-              --latest
+            gh release create "$tag" --verify-tag --title "$tag" --notes-file "$NOTES_FILE" "$flag"
           fi

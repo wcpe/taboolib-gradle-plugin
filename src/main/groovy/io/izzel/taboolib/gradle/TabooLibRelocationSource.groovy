@@ -66,6 +66,10 @@ class TabooLibRelocationSource implements Serializable {
     private final Provider<Map<String, String>> bundledInits
     /** 共享 TabooLib 模式：模块不内嵌，由外部 TabooLib 提供者插件提供 */
     private final Provider<Boolean> sharedTabooLib
+    /** 共享失败回退内嵌：保留框架与模块字节，提供者缺席时自我托管 */
+    private final Provider<Boolean> sharedTabooLibFallback
+    /** 共享模式提供者插件名 */
+    private final Provider<String> sharedTabooLibProviderName
 
     TabooLibRelocationSource(boolean api,
                             Provider<String> taboolibVersion,
@@ -101,7 +105,9 @@ class TabooLibRelocationSource implements Serializable {
                             Provider<File> inJar,
                             Provider<Boolean> bundleModules,
                             Provider<Map<String, String>> bundledInits,
-                            Provider<Boolean> sharedTabooLib) {
+                            Provider<Boolean> sharedTabooLib,
+                            Provider<Boolean> sharedTabooLibFallback,
+                            Provider<String> sharedTabooLibProviderName) {
         this.api = api
         this.taboolibVersion = taboolibVersion
         this.coroutinesVersion = coroutinesVersion
@@ -137,6 +143,8 @@ class TabooLibRelocationSource implements Serializable {
         this.bundleModules = bundleModules
         this.bundledInits = bundledInits
         this.sharedTabooLib = sharedTabooLib
+        this.sharedTabooLibFallback = sharedTabooLibFallback
+        this.sharedTabooLibProviderName = sharedTabooLibProviderName
     }
 
     /**
@@ -148,7 +156,7 @@ class TabooLibRelocationSource implements Serializable {
      *
      * 默认 `inJar` 每次跟随最终 archiveFile；显式任务 setter 覆盖不被默认值刷新。
      */
-    void applyTo(TabooLibRelocation target) {
+    void applyTo(TabooLibRelocation target, boolean resolveBundledInits = true) {
         String version = taboolibVersion.getOrNull()
         String coroutines = coroutinesVersion.getOrNull()
         boolean skipKotlinRelocateValue = skipKotlinRelocate.get()
@@ -190,8 +198,11 @@ class TabooLibRelocationSource implements Serializable {
         target.envFileLibs = envFileLibs.get()
         target.envFileAssets = envFileAssets.get()
         target.bundleModules = bundleModules.get()
-        target.bundledInits = bundledInits.get()
+        // jar 刚创建时用户脚本可能还没写完，不应在首次填充时解析模块。
+        target.bundledInits = resolveBundledInits ? bundledInits.get() : [:]
         target.sharedTabooLib = sharedTabooLibValue
+        target.sharedTabooLibFallback = sharedTabooLibFallback.get()
+        target.sharedTabooLibProviderName = sharedTabooLibProviderName.getOrNull()?.trim() ?: 'TabooLib'
 
         target.coroutinesVersion = coroutines
         target.taboolibVersion = version

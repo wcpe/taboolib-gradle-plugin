@@ -1,3 +1,4 @@
+import org.gradle.api.publish.maven.tasks.PublishToMavenRepository
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -8,9 +9,48 @@ plugins {
     kotlin("jvm") version "1.9.24" // Keep this for compatibility
 }
 
-group = "io.izzel.taboolib"
-// 发布版本号直接读取 gradle.properties 的 version（Debian 式：上游版本 + wcpe 修订号，如 2.0.38-wcpe.1），
-// 与 tag 驱动的发布流程保持一致：打与 version 同名的 tag 即触发发布
+// 只接受 vX.Y.Z 和点分预发布标签；纯数字段不允许前导零。
+val numberPart = "(?:0|[1-9][0-9]*)"
+val prereleasePart = "(?:$numberPart|[0-9]*[A-Za-z-][A-Za-z0-9-]*)"
+val releaseTag = Regex("""v$numberPart\.$numberPart\.$numberPart(?:-$prereleasePart(?:\.$prereleasePart)*)?""")
+
+fun git(vararg args: String): String? {
+    if (!rootDir.resolve(".git").exists()) return null
+    return try {
+        val output = providers.exec {
+            commandLine("git", *args)
+            isIgnoreExitValue = true
+        }
+        if (output.result.get().exitValue == 0) output.standardOutput.asText.get().trim().ifEmpty { null } else null
+    } catch (_: GradleException) {
+        null
+    }
+}
+
+fun versionTags(filter: String) = git("tag", "--list", "v*", filter, "HEAD").orEmpty().lines().filter { releaseTag.matches(it) }
+
+// 显式版本优先；非标签提交从最近的有效标签追加提交距离和短哈希。
+val headTags = versionTags("--points-at")
+val resolvedVersion = providers.gradleProperty("version").orNull?.trim()?.takeIf { it.isNotEmpty() }
+    ?: headTags.firstOrNull()?.drop(1)
+    ?: versionTags("--merged").takeIf { it.isNotEmpty() }?.let { tags ->
+        git("describe", "--tags", "--long", "--abbrev=7", *tags.map { "--match=$it" }.toTypedArray())?.drop(1)
+    } ?: "0.0.0-dev"
+
+version = resolvedVersion
+tasks.withType<PublishToMavenRepository>().configureEach {
+    val tags = headTags
+    doFirst {
+        check(repository.url.scheme == "file" || "v${publication.version}" in tags) {
+            "远程发布要求当前提交带有与发布版本一致的有效标签：v${publication.version}"
+        }
+    }
+}
+if ("v$resolvedVersion" !in headTags) {
+    tasks.matching { it.name == "publishPlugins" }.configureEach {
+        doFirst { error("远程发布要求当前提交带有与发布版本一致的有效标签") }
+    }
+}
 
 configurations {
     create("embed") {
@@ -51,6 +91,7 @@ val functionalTest by tasks.registering(JavaExec::class) {
     mainClass.set("io.izzel.taboolib.gradle.TabooLibCacheFunctionalTest")
     args(providers.systemProperty("taboolib.functionalTest.directory")
         .getOrElse(layout.projectDirectory.dir(".tmp/cache-functional-test").asFile.absolutePath))
+    args(providers.systemProperty("taboolib.functionalTest.only").getOrElse(""))
     maxHeapSize = "512m"
     jvmArgs("-Dfile.encoding=UTF-8")
 }
@@ -66,12 +107,12 @@ tasks.jar {
 
 gradlePlugin {
     testSourceSets(functionalTestSourceSet)
-    website.set("https://github.com/TabooLib/taboolib-gradle-plugin")
-    vcsUrl.set("https://github.com/TabooLib/taboolib-gradle-plugin")
+    website.set("https://github.com/wcpe/taboolib-gradle-plugin")
+    vcsUrl.set("https://github.com/wcpe/taboolib-gradle-plugin")
 
     plugins {
         create("taboolib") {
-            id = "io.izzel.taboolib"
+            id = "top.wcpe.taboolib"
             displayName = "TabooLib Gradle Plugin"
             description = "TabooLib Gradle Plugin"
             implementationClass = "io.izzel.taboolib.gradle.TabooLibPlugin"
@@ -84,7 +125,7 @@ publishing {
     repositories {
         maven {
             credentials {
-                // 属性名对齐 taboolib fork：wcpeUsername / wcpePassword（发布到 io/izzel/taboolib/ 路径）
+                // 与框架使用相同的发布凭据属性名。
                 username = project.findProperty("wcpeUsername").toString()
                 password = project.findProperty("wcpePassword").toString()
             }
@@ -99,7 +140,7 @@ publishing {
     }
     // 不手动创建 publication：com.gradle.plugin-publish 已自动生成 pluginMaven publication
     // （artifactId = 项目名 taboolib-gradle-plugin）和 taboolibPluginMarkerMaven publication
-    // （artifactId = io.izzel.taboolib.gradle.plugin）。手动创建会与 pluginMaven 坐标重叠，
+    // （artifactId = top.wcpe.taboolib.gradle.plugin）。手动创建会与 pluginMaven 坐标重叠，
     // 导致两者发布到同一路径时 release 仓库拒绝覆盖。
 }
 
@@ -120,5 +161,7 @@ kotlin {
 }
 
 tasks.processResources {
+    // 只保留 java-gradle-plugin 为当前插件 ID 生成的描述符。
+    exclude("META-INF/gradle-plugins/io.izzel.taboolib.properties")
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 }

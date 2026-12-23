@@ -16,7 +16,7 @@ abstract class Builder {
         def str = []
         str += ''
         str += ''
-        str += '#         Powered by TabooLib 6.2         #'
+        str += '# 由 TabooLib 构建插件生成 #'
         str += ''
         str += ''
         return str

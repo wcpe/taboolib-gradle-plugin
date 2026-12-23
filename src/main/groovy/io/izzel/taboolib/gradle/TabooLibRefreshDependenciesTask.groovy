@@ -3,6 +3,7 @@ package io.izzel.taboolib.gradle
 import org.gradle.api.DefaultTask
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.TaskAction
 import org.gradle.work.DisableCachingByDefault
@@ -22,19 +23,21 @@ class TabooLibRefreshDependenciesTask extends DefaultTask {
     @Optional
     final Property<String> taboolibVersion = project.objects.property(String)
 
+    /** 配置期取得实际的 Gradle 用户目录，执行时不依赖守护进程工作目录。 */
+    @Internal
+    final File moduleCache = new File(project.gradle.gradleUserHomeDir, "caches/modules-2/files-2.1/${Env.MODULE_GROUP}")
+
     @TaskAction
     void refresh() {
         String version = taboolibVersion.getOrNull()
         if (version == null) {
             return
         }
-        // 保持原实现的相对路径语义：相对于当前工作目录的 Gradle 用户目录缓存。
-        def taboolibFile = new File("../../caches/modules-2/files-2.1/io.izzel.taboolib").canonicalFile
-        taboolibFile.listFiles()?.each { module ->
-            def file = new File(taboolibFile, "${module.name}/${version}")
-            if (file.exists()) {
-                file.deleteDir()
-                System.out.println("Delete $file")
+        moduleCache.listFiles()?.each { module ->
+            // 仅匹配实际存在的版本目录，不把版本字符串作为路径解析。
+            File file = module.listFiles()?.find { it.name == version && it.isDirectory() }
+            if (file != null && file.deleteDir()) {
+                logger.lifecycle("[TabooLib] 已清理缓存 $file")
             }
         }
     }

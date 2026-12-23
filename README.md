@@ -4,7 +4,9 @@
 
 ## 构件仓库
 
-本 fork 的构件发布于自有 Maven 仓库 `maven.wcpe.top`，坐标组为 `io.izzel.taboolib`，版本号遵循 `2.0.39-wcpe.N`（上游版本 + wcpe 修订号，最新版本见 [Releases](https://github.com/wcpe/taboolib-gradle-plugin/releases/latest)）。
+**目标版（尚未发布）**：插件 ID `top.wcpe.taboolib`，实现构件 `top.wcpe.taboolib:taboolib-gradle-plugin:3.0.0`，插件标记 `top.wcpe.taboolib:top.wcpe.taboolib.gradle.plugin:3.0.0`。框架模块同组、独立版本，例如 `top.wcpe.taboolib:common:6.4.0`。
+
+新插件不回退到 `io.izzel.taboolib` 分组。旧工程可继续使用旧 ID `io.izzel.taboolib` 和对应的 `2.0.39-wcpe.N` 系列插件，已发布版本见 [Releases](https://github.com/wcpe/taboolib-gradle-plugin/releases/latest)。
 
 ## 引用方式
 
@@ -19,20 +21,35 @@ pluginManagement {
 }
 ```
 
-然后在 `build.gradle.kts` 中使用（版本号见 [Releases](https://github.com/wcpe/taboolib-gradle-plugin/releases/latest)）：
+目标版发布后，在已有 Kotlin/JVM 工程的 `build.gradle.kts` 中应用新 ID。DSL 导入不变，仍须用 `version.taboolib` 显式指定框架版本：
 
 ```kotlin
-plugins {
-    id("io.izzel.taboolib") version "<版本号>"
+import io.izzel.taboolib.gradle.*
+
+plugins { id("top.wcpe.taboolib") version "3.0.0" }
+
+taboolib {
+    env { install(Basic, Bukkit) }
+    version { taboolib = "6.4.0" }
 }
 ```
 
+**默认构建共享瘦包**（`sharedTabooLib = true`）。`env` 中的 `sharedTabooLib` 与 `bundleModules` 互斥；仅声明 `bundleModules = true` 且未显式设置 `sharedTabooLib` 时自动按独立包处理：
+
+| 产物 | 在上述示例中追加的设置 | Bukkit 行为 |
+|---|---|---|
+| 共享瘦包（默认） | 不追加任何设置，或 `env { sharedTabooLib = true }` | 不含框架字节，保留模块声明和原包名。强依赖提供者（默认 `TabooLib`，可用 `env.sharedTabooLibProviderName` 改名），默认严格校验框架、Kotlin 和协程版本。 |
+| 独立包 | `env { bundleModules = true }` | 内嵌所选框架模块，默认重定位，无需提供者。 |
+| 提供者 | 在独立包的 `version` 块内加 `skipTabooLibRelocate = true` | 保留 `taboolib.*` 供共享，插件名须与消费者配置一致。 |
+| 传统按需下载 | `env { sharedTabooLib = false }` | 关闭共享，沿用运行期按需下载模块的非共享模式。 |
+| 回退变体 | 在共享瘦包的 `env` 块内加 `sharedTabooLibFallback = true` | 软依赖提供者，自带引导代码并自托管，不等于全量内嵌，仍可能下载模块。 |
+
+显式同时设置 `sharedTabooLib = true` 与 `bundleModules = true` 会报错；`sharedTabooLibFallback` 必须搭配共享模式（显式关闭共享后单独开启会报错）。各模式的第三方依赖都可能需要联网下载。共享服务端需手动安装 `TabooLib` 提供者插件；每次框架 GitHub Release 会附带同版本的 `TabooLibProvider-<version>.jar`，更新框架时替换 `plugins/` 中的提供者并重启服务器。
+
 ## 版本说明
 
-- 版本号格式：`<上游版本>-wcpe.N`（Debian 式），例如 `2.0.38-wcpe.1`
-- 版本号定义在 `gradle.properties`，发版时手动递增 `N`
-- 发布采用 tag 驱动：更新 `gradle.properties` 后打与 version 同名的 tag 并推送，即触发发布并创建 GitHub Release
-- 普通提交推送到 `main` 分支只做构建验证，不再自动发布
+- 构建优先采用 `-Pversion`；否则使用当前提交的 `vX.Y.Z` 标签（可带预发布后缀，去掉 `v`），或由最近有效标签、提交距离和短哈希推导开发版。无有效标签时使用开发版本，不再手改 `gradle.properties`。
+- 仅推送有效版本标签（例如 `v3.0.0`）才触发远程发布；普通提交只做验证。框架另行发布，不随本插件发布提供者。
 
 发布前先确认目标提交在 `main` 的「构建与缓存回归」通过，再为同一提交创建并推送版本 tag。该 CI 在 Gradle 9.4.0、9.5.0 上运行 `build validatePlugins`，其中 `build` → `check` 包含 `functionalTest`。tag 发布工作流会复用同一套验证，通过后才发布 Maven，Maven 发布成功后才创建 GitHub Release。所有 GitHub Release 命令明确使用当前 fork 仓库，且仅为已有 tag 创建 Release。
 
@@ -59,7 +76,7 @@ plugins {
 本地验证可用独立版本坐标发布，不覆盖正式发行版本：
 
 ```powershell
-.\gradlew.bat publishToMavenLocal '-Pversion=2.0.38-wcpe.3-local-test'
+.\gradlew.bat publishToMavenLocal '-Pversion=3.0.0-local-test'
 ```
 
 下游在插件仓库中启用 `mavenLocal()` 并选用该测试版本后，分别运行首次、重复和缓存恢复构建。
