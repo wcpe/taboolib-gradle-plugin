@@ -283,7 +283,7 @@ public final class TabooLibCacheFunctionalTest {
         GradleRunner runner = GradleRunner.create().withProjectDir(root.toFile()).withPluginClasspath();
         String home = System.getenv("TABOOLIB_TEST_GRADLE_HOME");
         return home == null || home.trim().isEmpty()
-                ? runner.withGradleVersion("9.5.0")
+                ? runner.withGradleVersion("9.9.3")
                 : runner.withGradleInstallation(new File(home));
     }
 
@@ -308,7 +308,7 @@ public final class TabooLibCacheFunctionalTest {
     }
 
     /**
-     * Gradle 9.5 严格 CC/IP：DeleteCode 只检查本项目 extra 与 Gradle 属性的存在性，
+     * Gradle 9.9.3 严格 CC/IP：DeleteCode 只检查本项目 extra 与 Gradle 属性的存在性，
      * 不继承父项目 extra；false 也是「存在」。测试必须先于既有功能案例执行。
      */
     private static void requireIsolatedSubprojectDeleteCode(Path parent) throws Exception {

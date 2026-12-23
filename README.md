@@ -52,7 +52,7 @@ taboolib {
 - 快照由 PR 自动发布到 `maven-snapshots` 并上传插件产物；快照版本优先使用手动输入，否则从最近的有效 `vX.Y.Z` 标签推导并追加 `-SNAPSHOT`，暂无有效标签时使用 `3.0.0-SNAPSHOT`。
 - 正式发布仅在推送有效版本标签（例如 `v3.0.0`）时触发；普通提交只做验证与快照发布。框架另行发布，不随本插件发布提供者。
 
-发布前先确认目标提交在 `main` 的「构建与缓存回归」通过，再为同一提交创建并推送版本 tag。该 CI 在 Gradle 9.4.0、9.5.0 上运行 `build validatePlugins`，其中 `build` → `check` 包含 `functionalTest`。tag 发布工作流会复用同一套验证，通过后才发布 Maven，Maven 发布成功后才创建 GitHub Release。所有 GitHub Release 命令明确使用当前 fork 仓库，且仅为已有 tag 创建 Release。
+发布前先确认目标提交在 `main` 的「构建与缓存回归」通过，再为同一提交创建并推送版本 tag。该 CI 在 Gradle 9.9.3 上运行 `build validatePlugins`，其中 `build` → `check` 包含 `functionalTest`。tag 发布工作流会复用同一套验证，通过后才发布 Maven，Maven 发布成功后才创建 GitHub Release。所有 GitHub Release 命令明确使用当前 fork 仓库，且仅为已有 tag 创建 Release。
 
 本次变更见 [CHANGELOG.md](CHANGELOG.md)。正式发布后还需回读实现 JAR、POM/GMM、源码与文档 JAR 及插件 marker POM，确认远端制品完整，再让下游切换正式坐标。
 
@@ -60,7 +60,7 @@ taboolib {
 
 重定位和描述文件生成由 `jar` 任务在打包末尾完成。`jar.archiveFile` 仍指向配置的最终产物（默认在 `build/libs`），`taboolibMainTask` 保留为依赖 `jar` 的兼容入口，其原有配置属性仍然生效。指定 `classifier` 时额外产物也由 `jar` 跟踪；不应再通过其他任务覆写这些输出。默认重定位输入随 `jar.archiveFile` 的最终归档名和目录变化；若通过 `taboolibMainTask.inJar` 显式指定外部 File，则保留该覆盖，设置回 null 可恢复默认输入。显式输入且 classifier 为空时仍原位重写输入；要保留原始输入应设置非空 classifier。
 
-显式设置 `taboolibMainTask.enabled = false` 或通过 `-x taboolibMainTask` 排除任务时，仍保留原始 JAR；开关也参与缓存键。排除选择器在配置期使用当前 Gradle 的 `NameMatcher` 匹配任务名与路径缩写，执行期不查询任务图。此 fork 定位为 Gradle 9 兼容修复，本轮回归覆盖 9.4 与下游使用的 9.5，不据此新增其他 Gradle 版本的支持承诺。
+显式设置 `taboolibMainTask.enabled = false` 或通过 `-x taboolibMainTask` 排除任务时，仍保留原始 JAR；开关也参与缓存键。排除选择器在配置期使用当前 Gradle 的 `NameMatcher` 匹配任务名与路径缩写，执行期不查询任务图。此 fork 定位为 Gradle 9 兼容修复，CI 回归覆盖 Gradle 9.9.3，不据此新增其他 Gradle 版本的支持承诺。
 
 所有影响产物的 TabooLib 配置（包括平台描述、重定位规则顺序和 `DeleteCode`）纳入 `jar` 输入，ZIP 条目顺序和时间戳固定。启用 `--build-cache` 后支持任务缓存；同一工程重复构建支持 `UP-TO-DATE`，`--configuration-cache-problems=fail` 用于严格验证配置缓存兼容性。
 
