@@ -3,9 +3,11 @@ package io.izzel.taboolib.gradle
 import io.izzel.taboolib.gradle.description.Builder
 import io.izzel.taboolib.gradle.description.Description
 import io.izzel.taboolib.gradle.description.Platforms
+import org.gradle.api.InvalidUserDataException
 import org.gradle.api.logging.Logger
 import org.objectweb.asm.ClassReader
 import org.objectweb.asm.ClassWriter
+import org.objectweb.asm.Opcodes
 import org.objectweb.asm.commons.ClassRemapper
 
 import java.nio.charset.StandardCharsets
@@ -21,6 +23,8 @@ import java.util.jar.JarFile
 
 /** 重定位配置与处理器只持普通数据，可安全保存到 Gradle 配置缓存。 */
 class TabooLibRelocation implements Serializable {
+
+    private static final List<Platforms> SHARED_ENTRY_PLATFORMS = [Platforms.BUKKIT, Platforms.VELOCITY].asImmutable()
 
     boolean enabled = true
 
@@ -168,8 +172,18 @@ class TabooLibRelocation implements Serializable {
             return [:]
         }
         injectSharedProviderDependency()
-        return Platforms.values().findAll { modules.contains(it.module) }.collectEntries {
-            [(it.file): it.builder.build(pluginDescription, projectName, projectGroup, projectVersion, skipTabooLibRelocate)]
+        return Platforms.values().findAll { modules.contains(it.module) }.collectEntries { platform ->
+            // 共享模式的入口必须由消费者自己的类加载器定义。任务输入和产物使用同一份描述符。
+            byte[] bytes
+            if (sharedTabooLib && platform == Platforms.BUKKIT) {
+                bytes = platform.builder.buildWithMain(pluginDescription, projectName, projectVersion, sharedMainClass(platform))
+            } else if (sharedTabooLib && platform == Platforms.VELOCITY) {
+                bytes = platform.builder.buildWithMain(pluginDescription, projectName, projectVersion, sharedMainClass(platform),
+                        sharedTabooLibProviderName, sharedTabooLibFallback)
+            } else {
+                bytes = platform.builder.build(pluginDescription, projectName, projectGroup, projectVersion, skipTabooLibRelocate)
+            }
+            [(platform.file): bytes]
         }
     }
 
@@ -191,16 +205,28 @@ class TabooLibRelocation implements Serializable {
         if (provider.isEmpty()) {
             return
         }
-        boolean exists = pluginDescription.dep.dependencies.any { it.name == provider }
-        if (exists) {
+        def existing = pluginDescription.dep.dependencies.findAll { it.name == provider }
+        if (existing.any { it.with == null }) {
+            return
+        }
+        // 只为代理声明的依赖不能替代 Bukkit 的加载顺序。避免在其他平台重复注入。
+        if (existing && (!modules.contains(Platforms.BUKKIT.module) || existing.any { it.with.equalsIgnoreCase('bukkit') })) {
             return
         }
         def dep = pluginDescription.dep.name(provider)
+        if (existing) {
+            dep.with('bukkit')
+        }
         // 回退内嵌变体自我托管能力完整，提供者缺席也能运行：softdepend；
         // 瘦消费者没有提供者必然类链接失败：depend（默认语义，不设 optional）
         if (sharedTabooLibFallback) {
             dep.optional(true)
         }
+    }
+
+    /** 仅在消费者引用版本化的运行库时由提供者承载。 */
+    boolean sharesKotlinRuntime() {
+        return sharedTabooLib && !sharedTabooLibFallback && !skipKotlinRelocate && kotlinVersion
     }
 
     void relocate(Logger logger) {
@@ -211,6 +237,8 @@ class TabooLibRelocation implements Serializable {
         // 配置
         def mapping = relocations.collectEntries { [(it.key.replace('.', '/')), it.value.replace('.', '/')] }
         def remapper = new RelocateRemapper(relocations, mapping as Map<String, String>)
+        String kotlinPackage = sharesKotlinRuntime() ? mapping['kotlin/'] : null
+        String coroutinesPackage = kotlinPackage && coroutinesVersion ? mapping['kotlinx/coroutines/'] : null
 
         // 文件
         def outJar = outputJar
@@ -233,6 +261,14 @@ class TabooLibRelocation implements Serializable {
                     // 忽略用户定义的文件
                     if (exclude.stream().any { String e -> path.startsWith(e) }) {
                         return
+                    }
+                    // 同一版本的运行库只由提供者定义。按最终路径判断，保留原包名注解、
+                    // 其他版本的依赖及未交给框架重定位的协程。
+                    if (kotlinPackage && path.startsWith('kotlin')) {
+                        String mapped = remapper.map(path)
+                        if (mapped.startsWith(kotlinPackage) || (coroutinesPackage && mapped.startsWith(coroutinesPackage))) {
+                            return
+                        }
                     }
                     // 预读字节，避免线程间共享 JarFile InputStream
                     def bytes = jarFile.getInputStream(jarEntry).withCloseable { it.bytes }
@@ -272,21 +308,21 @@ class TabooLibRelocation implements Serializable {
                 extraEntries.add(TabooLibRelocation.toDeflatedEntry("META-INF/taboolib/version.properties", buildVersion()))
             }
             // 插件文件
-            buildPlatformFiles().each { path, bytes ->
-                if (sharedTabooLib && path.endsWith('.yml')) {
-                    // 共享模式：Paper 的 JavaPlugin 构造会用「实例类的类加载器」做一次性校验，
-                    // 共享的 taboolib.platform.BukkitPlugin 属于提供者插件，不能再被其它插件实例化。
-                    // 所以为每个插件生成一个自己的子类（放在本插件 jar 内），plugin.yml 指向它。
-                    bytes = new String(bytes, StandardCharsets.UTF_8)
-                            .replace('main: taboolib.platform.BukkitPlugin', 'main: ' + sharedMainClass())
-                            .getBytes(StandardCharsets.UTF_8)
-                }
+            def platformFiles = buildPlatformFiles()
+            platformFiles.each { path, bytes ->
                 extraEntries.add(TabooLibRelocation.toDeflatedEntry(path, bytes))
             }
-            if (sharedTabooLib) {
-                // 共享模式下生成的插件主类（每个插件一个子类，继承共享的 taboolib.platform.BukkitPlugin）
-                String mainInternal = sharedMainClass().replace('.', '/')
-                extraEntries.add(TabooLibRelocation.toDeflatedEntry(mainInternal + ".class", buildSharedMainClass()))
+            for (Platforms platform : SHARED_ENTRY_PLATFORMS) {
+                if (!sharedTabooLib || !platformFiles.containsKey(platform.file)) {
+                    continue
+                }
+                String path = sharedMainClass(platform).replace('.', '/') + '.class'
+                def mainEntry = TabooLibRelocation.toDeflatedEntry(path, buildSharedMainClass(platform))
+                // 检查重定位后的路径，防止写入时按首条去重吞掉入口。原位重复打包允许相同字节。
+                if (results.any { it.name == path && !Arrays.equals(it.data as byte[], mainEntry.data as byte[]) }) {
+                    throw new InvalidUserDataException("[TabooLib] 共享 ${platform.key} 入口与已有类冲突：${path}，请调整类名或重定位规则")
+                }
+                extraEntries.add(mainEntry)
             }
             if (bundleModules) {
                 // 自打包模式：记录内嵌模块的初始化入口，运行期据此跳过模块下载并调用这些方法
@@ -462,32 +498,50 @@ class TabooLibRelocation implements Serializable {
     }
 
     /**
-     * 共享模式下为插件生成的主类全名（继承 taboolib.platform.BukkitPlugin，放在本插件 jar 内）。
+     * 两个平台的引导类分别命名，避免多平台产物中入口互相覆盖或与业务类 XxxPlugin 冲突。
      * 组名为空（未设置 group 的最小工程）时不能拼出前导点——那会产生非法类名，
      * Paper 加载时直接反射失败。
      */
-    String sharedMainClass() {
+    String sharedMainClass(Platforms platform = Platforms.BUKKIT) {
         String name = pluginDescription?.name ?: projectName
         String simple = (name ?: 'Plugin').replaceAll('[^A-Za-z0-9_]', '_')
         String group = (projectGroup ?: '').trim()
-        return group.isEmpty() ? simple + 'Plugin' : group + '.' + simple + 'Plugin'
+        String suffix = platform == Platforms.VELOCITY ? '__TabooLibVelocityMain' : '__TabooLibMain'
+        return (group.isEmpty() ? '' : group + '.') + simple + suffix
     }
 
-    /**
-     * 生成共享模式下的插件主类字节码：
-     * `public class XxxPlugin extends taboolib.platform.BukkitPlugin { public XxxPlugin() { super(); } }`
-     */
-    byte[] buildSharedMainClass() {
-        String internal = sharedMainClass().replace('.', '/')
+    /** Bukkit 用无参构造，Velocity 由 Guice 注入三个参数，均直接转交对应平台的父类。 */
+    byte[] buildSharedMainClass(Platforms platform = Platforms.BUKKIT) {
+        boolean velocity = platform == Platforms.VELOCITY
+        String parent = velocity ? 'taboolib/platform/VelocityPlugin' : 'taboolib/platform/BukkitPlugin'
+        String constructor = velocity
+                ? '(Lcom/velocitypowered/api/proxy/ProxyServer;Lorg/slf4j/Logger;Ljava/nio/file/Path;)V'
+                : '()V'
+        String internal = sharedMainClass(platform).replace('.', '/')
         def cw = new ClassWriter(0)
-        cw.visit(org.objectweb.asm.Opcodes.V1_8, org.objectweb.asm.Opcodes.ACC_PUBLIC, internal, null,
-                'taboolib/platform/BukkitPlugin', null)
-        def mv = cw.visitMethod(org.objectweb.asm.Opcodes.ACC_PUBLIC, '<init>', '()V', null, null)
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, internal, null, parent, null)
+        if (velocity) {
+            // 父类按实际入口类上的注解认领插件上下文，插件标识必须与描述符一致。
+            String name = pluginDescription?.name ?: projectName
+            def plugin = cw.visitAnnotation('Lcom/velocitypowered/api/plugin/Plugin;', true)
+            plugin.visit('id', name.toLowerCase(Locale.ROOT))
+            plugin.visit('name', name)
+            plugin.visit('version', projectVersion)
+            plugin.visitEnd()
+        }
+        def mv = cw.visitMethod(Opcodes.ACC_PUBLIC, '<init>', constructor, null, null)
+        if (velocity) {
+            mv.visitAnnotation('Lcom/google/inject/Inject;', true).visitEnd()
+            mv.visitParameterAnnotation(2, 'Lcom/velocitypowered/api/plugin/annotation/DataDirectory;', true).visitEnd()
+        }
         mv.visitCode()
-        mv.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 0)
-        mv.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESPECIAL, 'taboolib/platform/BukkitPlugin', '<init>', '()V', false)
-        mv.visitInsn(org.objectweb.asm.Opcodes.RETURN)
-        mv.visitMaxs(1, 1)
+        int slots = velocity ? 4 : 1
+        for (int i = 0; i < slots; i++) {
+            mv.visitVarInsn(Opcodes.ALOAD, i)
+        }
+        mv.visitMethodInsn(Opcodes.INVOKESPECIAL, parent, '<init>', constructor, false)
+        mv.visitInsn(Opcodes.RETURN)
+        mv.visitMaxs(slots, slots)
         mv.visitEnd()
         cw.visitEnd()
         return cw.toByteArray()

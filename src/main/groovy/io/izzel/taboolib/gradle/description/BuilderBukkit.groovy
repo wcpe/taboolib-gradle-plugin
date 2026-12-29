@@ -2,18 +2,17 @@ package io.izzel.taboolib.gradle.description
 
 class BuilderBukkit extends Builder {
 
-    @SuppressWarnings('GroovyAssignabilityCheck')
     @Override
     byte[] build(Description description, String projectName, String projectGroup, String projectVersion, boolean skipTabooLibRelocate) {
+        String main = skipTabooLibRelocate ? 'taboolib.platform.BukkitPlugin' : "${projectGroup}.taboolib.platform.BukkitPlugin"
+        return buildWithMain(description, projectName, projectVersion, main)
+    }
+
+    @SuppressWarnings('GroovyAssignabilityCheck')
+    byte[] buildWithMain(Description description, String projectName, String projectVersion, String main) {
         def body = startBukkitFile()
         body += "name: ${description.name ?: projectName}"
-
-        if (skipTabooLibRelocate) {
-            body += "main: taboolib.platform.BukkitPlugin"
-        } else {
-            body += "main: ${projectGroup}.taboolib.platform.BukkitPlugin"
-        }
-
+        body += "main: ${main}"
         body += "version: ${projectVersion}"
         write(body, description.lin.links['homepage'], 'website')
 

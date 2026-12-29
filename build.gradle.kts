@@ -73,9 +73,11 @@ dependencies {
     compileOnly("org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.24")
     "embed"("org.ow2.asm:asm:9.9")
     "embed"("org.ow2.asm:asm-commons:9.9")
-    "embed"("com.google.code.gson:gson:2.9.0")
+    val gson = "com.google.code.gson:gson:2.9.0"
+    "embed"(gson)
     "embed"(kotlin("stdlib"))
     add(functionalTestSourceSet.implementationConfigurationName, gradleTestKit())
+    add(functionalTestSourceSet.implementationConfigurationName, gson)
     kotlinPluginTestRuntime("org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.24")
 }
 
