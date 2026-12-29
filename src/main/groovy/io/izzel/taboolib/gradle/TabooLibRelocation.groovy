@@ -224,6 +224,11 @@ class TabooLibRelocation implements Serializable {
         }
     }
 
+    /** 仅在消费者引用版本化的运行库时由提供者承载。 */
+    boolean sharesKotlinRuntime() {
+        return sharedTabooLib && !sharedTabooLibFallback && !skipKotlinRelocate && kotlinVersion
+    }
+
     void relocate(Logger logger) {
         if (subproject || !enabled || excluded) {
             return
@@ -232,6 +237,8 @@ class TabooLibRelocation implements Serializable {
         // 配置
         def mapping = relocations.collectEntries { [(it.key.replace('.', '/')), it.value.replace('.', '/')] }
         def remapper = new RelocateRemapper(relocations, mapping as Map<String, String>)
+        String kotlinPackage = sharesKotlinRuntime() ? mapping['kotlin/'] : null
+        String coroutinesPackage = kotlinPackage && coroutinesVersion ? mapping['kotlinx/coroutines/'] : null
 
         // 文件
         def outJar = outputJar
@@ -254,6 +261,14 @@ class TabooLibRelocation implements Serializable {
                     // 忽略用户定义的文件
                     if (exclude.stream().any { String e -> path.startsWith(e) }) {
                         return
+                    }
+                    // 同一版本的运行库只由提供者定义。按最终路径判断，保留原包名注解、
+                    // 其他版本的依赖及未交给框架重定位的协程。
+                    if (kotlinPackage && path.startsWith('kotlin')) {
+                        String mapped = remapper.map(path)
+                        if (mapped.startsWith(kotlinPackage) || (coroutinesPackage && mapped.startsWith(coroutinesPackage))) {
+                            return
+                        }
                     }
                     // 预读字节，避免线程间共享 JarFile InputStream
                     def bytes = jarFile.getInputStream(jarEntry).withCloseable { it.bytes }

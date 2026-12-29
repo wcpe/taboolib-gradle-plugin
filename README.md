@@ -46,6 +46,8 @@ taboolib {
 
 显式同时设置 `sharedTabooLib = true` 与 `bundleModules = true` 会报错；`sharedTabooLibFallback` 必须搭配共享模式（显式关闭共享后单独开启会报错）。各模式的第三方依赖都可能需要联网下载。共享服务端需按平台安装对应的[提供者插件](https://github.com/wcpe/taboolib/blob/main/docs/provider.md)。
 
+启用 Kotlin 重定位的共享瘦包会排除目标版本的 Kotlin 标准库和协程副本，并写入 `skip-kotlin-download=true`。部署时请确保提供者能加载匹配的版本。使用 Kotlin `2.3.21` 和协程 `1.8.1` 的提供者时，消费者也应使用 Kotlin Gradle 插件 `2.3.21` 并显式配置 `version { coroutines = "1.8.1" }`。其他版本已重定位的类、`kotlin/Metadata` 等原包名注解仍保留。设置 `coroutines = null` 后由工程自行管理协程。关闭 Kotlin 重定位、使用独立包或回退包时，显式内嵌的运行库与原有下载设置保持不变。
+
 自动生成平台描述符时，每个共享消费者都拥有自己的引导类。Bukkit 和 Folia 使用 `__TabooLibMain` 后缀，依赖 `TabooLib`。Velocity 使用 `__TabooLibVelocityMain` 后缀，注入代理、日志和数据目录，依赖 ID 为 `taboolib`。已有业务类可以继续命名为 `插件名Plugin`。若重定位后仍与引导类同名，构建会报告冲突路径。
 
 设置 `skipPlatformFile = true` 后，插件需自行提供入口和描述符。Velocity 共享包应在 `velocity-plugin.json` 中声明必需依赖 `{"id":"taboolib","optional":false}`，且入口继承 `taboolib.platform.VelocityPlugin`。

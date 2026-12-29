@@ -666,6 +666,7 @@ public final class TabooLibCacheFunctionalTest {
         writeExternalIocMavenArtifact(repository);
         requireSharedBukkitEntry(parent, repository);
         requireSharedVelocityEntry(parent);
+        requireSharedKotlinPackaging(parent);
         for (Packaging mode : Packaging.values()) {
             requireSharedExternalIocVariant(parent, repository, mode);
         }
@@ -817,6 +818,75 @@ public final class TabooLibCacheFunctionalTest {
         try (JarFile file = new JarFile(jar.toFile())) {
             require(custom.equals(readJarText(file, "velocity-plugin.json")) && file.getJarEntry(main.replace('.', '/') + ".class") == null,
                     "自定义 Velocity 描述符和入口应保持原样", result);
+        }
+    }
+
+    /** 用实际打包的类验证共享引用能在提供者中解析，兼容依赖不能因前缀相似而被过滤。 */
+    private static void requireSharedKotlinPackaging(Path parent) throws Exception {
+        Path root = parent.resolve("shared-kotlin");
+        write(root, "settings.gradle", "rootProject.name = 'runtime'\n");
+        write(root, "gradle.properties", "org.gradle.jvmargs=-Xmx512m\norg.gradle.workers.max=2\n");
+        write(root, "src/main/java/kotlin/Unit.java", "package kotlin; public class Unit {}");
+        write(root, "src/main/java/kotlin/Metadata.java", "package kotlin; public @interface Metadata {}");
+        write(root, "src/main/java/kotlinx/coroutines/Job.java", "package kotlinx.coroutines; public interface Job {}");
+        write(root, "src/main/java/kotlin1822/Legacy.java", "package kotlin1822; public class Legacy {}");
+        write(root, "src/main/java/fixture/Consumer.java", "package fixture; @kotlin.Metadata public class Consumer {"
+                + " public kotlin.Unit unit; public kotlinx.coroutines.Job job; }");
+        write(root, "build.gradle", "plugins { id 'java'; id 'top.wcpe.taboolib' }\n"
+                + "group = 'fixture'; version = '1.0'\n"
+                + "def mode = providers.gradleProperty('mode').get()\n"
+                + "taboolib {\n"
+                + "    env { bundleModules = mode == 'standalone'; sharedTabooLibFallback = mode == 'fallback' }\n"
+                + "    version { coroutines = mode == 'manual' ? null : '1.8.1'; skipKotlinRelocate = mode == 'raw'; skipPlatformFile = true }\n"
+                + "}\n"
+                + "configurations.compileOnly.dependencies.clear()\n"
+                + "if (mode == 'standalone') tasks.jar { exclude 'fixture/**' }\n");
+        Path jar = root.resolve("build/libs/runtime-1.0.jar");
+        Path runtime = root.resolve("runtime.jar");
+        String kotlin;
+        BuildResult result = run(root, "jar", "-Pmode=standalone");
+        try (JarFile file = new JarFile(jar.toFile())) {
+            Properties version = readJarProperties(file, "version");
+            kotlin = "kotlin" + version.getProperty("kotlin").replaceAll("[._-]", "");
+            require("false".equals(version.getProperty("skip-kotlin-download")), "独立包应保留下载配置", result);
+            requireJarEntry(file, kotlin + "/Unit.class");
+            requireJarEntry(file, kotlin + "x/coroutines181/Job.class");
+        }
+        Files.copy(jar, runtime);
+        result = run(root, "jar", "-Pmode=slim");
+        try (JarFile file = new JarFile(jar.toFile());
+             URLClassLoader provider = new URLClassLoader(new URL[]{runtime.toUri().toURL()}, null);
+             URLClassLoader consumer = new URLClassLoader(new URL[]{jar.toUri().toURL()}, provider)) {
+            require("true".equals(readJarProperties(file, "version").getProperty("skip-kotlin-download")),
+                    "共享包不应下载第二份运行库", result);
+            require(file.getJarEntry(kotlin + "/Unit.class") == null && file.getJarEntry(kotlin + "x/coroutines181/Job.class") == null
+                            && file.getJarEntry("kotlin/Unit.class") == null && file.getJarEntry("kotlinx/coroutines/Job.class") == null,
+                    "共享包不应内嵌同版本运行库", result);
+            requireJarEntry(file, "kotlin1822/Legacy.class");
+            requireJarEntry(file, "kotlin/Metadata.class");
+            Class<?> type = consumer.loadClass("fixture.Consumer");
+            require(type.getClassLoader() == consumer && type.getField("unit").getType() == provider.loadClass(kotlin + ".Unit")
+                            && type.getField("job").getType() == provider.loadClass(kotlin + "x.coroutines181.Job"),
+                    "消费者必须引用提供者的版本化运行库", result);
+        }
+        result = run(root, "jar", "-Pmode=fallback");
+        try (JarFile file = new JarFile(jar.toFile())) {
+            require("false".equals(readJarProperties(file, "version").getProperty("skip-kotlin-download")),
+                    "回退包必须保留自托管能力", result);
+            requireJarEntry(file, kotlin + "/Unit.class");
+            requireJarEntry(file, kotlin + "x/coroutines181/Job.class");
+        }
+        result = run(root, "jar", "-Pmode=raw");
+        try (JarFile file = new JarFile(jar.toFile())) {
+            require("false".equals(readJarProperties(file, "version").getProperty("skip-kotlin-download")),
+                    "关闭重定位时不得假定提供者存在原包名运行库", result);
+            requireJarEntry(file, "kotlin/Unit.class");
+            requireJarEntry(file, "kotlinx/coroutines/Job.class");
+        }
+        result = run(root, "jar", "-Pmode=manual");
+        try (JarFile file = new JarFile(jar.toFile())) {
+            require(file.getJarEntry(kotlin + "/Unit.class") == null, "标准库仍应共享", result);
+            requireJarEntry(file, "kotlinx/coroutines/Job.class");
         }
     }
 

@@ -174,7 +174,6 @@ class TabooLibRelocationSource implements Serializable {
         target.subproject = subproject.get()
         target.skipVersionFile = skipVersionFile.get()
         target.skipPlatformFile = skipPlatformFile.get()
-        target.skipKotlin = skipKotlin.get()
         target.skipKotlinRelocate = skipKotlinRelocateValue
         target.skipTabooLibRelocate = skipTabooLibRelocateValue
         target.deleteCode = deleteCode.get()
@@ -206,6 +205,8 @@ class TabooLibRelocationSource implements Serializable {
 
         target.coroutinesVersion = coroutines
         target.taboolibVersion = version
+        // 关闭重定位的消费者可能显式提供原包名运行库，不能强行禁用其下载策略。
+        target.skipKotlin = skipKotlin.get() || target.sharesKotlinRuntime()
 
         // 重定向规则顺序必须与历史一致：先用用户声明的规则，再追加 TabooLib / Kotlin 规则。
         // 每次都重建 Map（而不是在原 Map 上追加），保证反复取用时结果不变。
