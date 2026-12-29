@@ -1,10 +1,16 @@
 package io.izzel.taboolib.gradle;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import org.gradle.testkit.runner.BuildResult;
 import org.gradle.testkit.runner.GradleRunner;
 import org.gradle.testkit.runner.TaskOutcome;
 
 import java.io.File;
+import java.lang.annotation.Annotation;
+import java.lang.reflect.Constructor;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import javax.tools.JavaCompiler;
 import javax.tools.ToolProvider;
@@ -658,11 +664,160 @@ public final class TabooLibCacheFunctionalTest {
     private static void requireSharedExternalIocPackaging(Path parent) throws Exception {
         Path repository = parent.resolve("shared-external-ioc-repository");
         writeExternalIocMavenArtifact(repository);
+        requireSharedBukkitEntry(parent, repository);
+        requireSharedVelocityEntry(parent);
         for (Packaging mode : Packaging.values()) {
             requireSharedExternalIocVariant(parent, repository, mode);
         }
         requireInvalidMode(parent, repository, "conflicting-modes", "sharedTabooLib = true; bundleModules = true", "bundleModules");
         requireInvalidMode(parent, repository, "orphan-fallback", "sharedTabooLib = false; sharedTabooLibFallback = true", "sharedTabooLibFallback");
+    }
+
+    /** 不设 group，并让业务类占用旧入口名。通过两个类加载器验证最终产物能从提供者继承并实例化。 */
+    private static void requireSharedBukkitEntry(Path parent, Path repository) throws Exception {
+        Path root = parent.resolve("shared-bukkit-entry");
+        write(root, "settings.gradle", "rootProject.name = 'Lodestone'\n");
+        write(root, "gradle.properties", "org.gradle.jvmargs=-Xmx512m\norg.gradle.workers.max=2\n");
+        write(root, "src/main/java/LodestonePlugin.java", "public final class LodestonePlugin {}\n");
+        String script = "plugins { id 'java'; id 'top.wcpe.taboolib' }\n"
+                + "version = '1.0'\n"
+                + "taboolib {\n"
+                + "    env { install('platform-bukkit') }\n"
+                + "    version { taboolib = null; coroutines = null; skipKotlinRelocate = true }\n"
+                + "}\n"
+                + "configurations.compileOnly.dependencies.clear()\n";
+        write(root, "build.gradle", script);
+        BuildResult result = run(root, "jar");
+        Path jar = root.resolve("build/libs/Lodestone-1.0.jar");
+        Path platform = repository.resolve("top/wcpe/taboolib/platform-bukkit/6.4.0/platform-bukkit-6.4.0.jar");
+        String main = "Lodestone__TabooLibMain";
+        try (JarFile file = new JarFile(jar.toFile());
+             URLClassLoader provider = new URLClassLoader(new URL[]{platform.toUri().toURL()}, null);
+             URLClassLoader consumer = new URLClassLoader(new URL[]{jar.toUri().toURL()}, provider)) {
+            require(Arrays.asList(readJarText(file, "plugin.yml").split("\n")).contains("main: " + main),
+                    "空 group 的共享入口必须使用合法的无包名类名", result);
+            Class<?> entry = consumer.loadClass(main);
+            require(entry.getClassLoader() == consumer && entry.getSuperclass() == provider.loadClass("taboolib.platform.BukkitPlugin"),
+                    "共享引导类应在消费者内定义并继承提供者的入口", result);
+            entry.getConstructor().newInstance();
+            require(consumer.loadClass("LodestonePlugin").getSuperclass() == Object.class, "同名业务类被覆盖", result);
+        }
+
+        write(root, "build.gradle", script.replace("platform-bukkit", "platform-velocity"));
+        result = run(root, "jar");
+        try (JarFile file = new JarFile(jar.toFile())) {
+            requireVelocityDescriptor(file, "Lodestone__TabooLibVelocityMain", "taboolib", false, result);
+            require(file.getJarEntry("plugin.yml") == null && file.getJarEntry(main + ".class") == null,
+                    "Velocity 插件不应包含 Bukkit 描述符或引导类", result);
+        }
+        write(root, "build.gradle", script + "taboolib { version { skipPlatformFile = true } }\n");
+        result = run(root, "jar");
+        try (JarFile file = new JarFile(jar.toFile())) {
+            require(file.getJarEntry("plugin.yml") == null && file.getJarEntry(main + ".class") == null,
+                    "跳过描述符生成时不应附送 Bukkit 引导类", result);
+        }
+
+        // 重定位后才发生的同名冲突也必须阻止打包，避免主类在去重时被业务类替换。
+        write(root, "build.gradle", script + "taboolib { relocate 'LodestonePlugin', '" + main + "' }\n");
+        BuildResult failure = GradleRunner.create().withProjectDir(root.toFile()).withPluginClasspath()
+                .withArguments("jar", "--offline", "--console=plain").buildAndFail();
+        require(failure.getOutput().contains(main + ".class") && failure.getOutput().contains("共享 Bukkit 入口"),
+                "共享引导类冲突必须报告具体路径", failure);
+    }
+
+    private static void requireVelocityDescriptor(JarFile file, String main, String provider, boolean optional,
+                                                   BuildResult result) throws Exception {
+        JsonObject descriptor = JsonParser.parseString(readJarText(file, "velocity-plugin.json")).getAsJsonObject();
+        require(main.equals(descriptor.get("main").getAsString()), "Velocity 描述符入口错误", result);
+        requireJarEntry(file, main.replace('.', '/') + ".class");
+        if (provider == null) {
+            require(!descriptor.has("dependencies"), "独立包不应注入提供者依赖", result);
+            return;
+        }
+        require(descriptor.getAsJsonArray("dependencies").size() == 1, "Velocity 提供者应只注入一次", result);
+        JsonObject dependency = descriptor.getAsJsonArray("dependencies").get(0).getAsJsonObject();
+        require(provider.equals(dependency.get("id").getAsString()) && dependency.get("optional").getAsBoolean() == optional,
+                "Velocity 提供者的标识或依赖强度不正确", result);
+    }
+
+    /** 用最小平台类验证构造器、运行时注解和参数转发，不依赖外部代理服务。 */
+    private static void requireSharedVelocityEntry(Path parent) throws Exception {
+        Path root = parent.resolve("shared-velocity-entry");
+        write(root, "settings.gradle", "rootProject.name = 'proxy'\n");
+        write(root, "gradle.properties", "org.gradle.jvmargs=-Xmx512m\norg.gradle.workers.max=2\n");
+        String src = "src/main/java/";
+        String runtime = "@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) ";
+        write(root, src + "com/google/inject/Inject.java", "package com.google.inject; " + runtime + "public @interface Inject {}");
+        write(root, src + "com/velocitypowered/api/plugin/annotation/DataDirectory.java",
+                "package com.velocitypowered.api.plugin.annotation; " + runtime + "public @interface DataDirectory {}");
+        write(root, src + "com/velocitypowered/api/plugin/Plugin.java", "package com.velocitypowered.api.plugin; " + runtime
+                + "public @interface Plugin { String id(); String name(); String version(); }");
+        write(root, src + "com/velocitypowered/api/proxy/ProxyServer.java",
+                "package com.velocitypowered.api.proxy; public interface ProxyServer {}");
+        write(root, src + "org/slf4j/Logger.java", "package org.slf4j; public interface Logger {}");
+        write(root, src + "taboolib/platform/VelocityPlugin.java", "package taboolib.platform; public class VelocityPlugin {\n"
+                + "    public final java.nio.file.Path path;\n"
+                + "    public VelocityPlugin(com.velocitypowered.api.proxy.ProxyServer server, org.slf4j.Logger logger,"
+                + " java.nio.file.Path path) { this.path = path; }\n}\n");
+        String script = "plugins { id 'java'; id 'top.wcpe.taboolib' }\n"
+                + "group = 'fixture'; version = '1.0'\n"
+                + "taboolib {\n"
+                + "    description { name('LodestoneProxy') }\n"
+                + "    env { install('platform-velocity') }\n"
+                + "    version { taboolib = null; coroutines = null; skipKotlinRelocate = true }\n"
+                + "}\n"
+                + "configurations.compileOnly.dependencies.clear()\n"
+                + "tasks.jar { exclude 'com/**', 'org/**' }\n";
+        String shared = script + "tasks.jar { exclude 'taboolib/**' }\n";
+        write(root, "build.gradle", shared + "taboolib { env { install('platform-bukkit') }; "
+                + "des.dep.name('TabooLib').with('velocity') }\n");
+        Path jar = root.resolve("build/libs/proxy-1.0.jar");
+        String main = "fixture.LodestoneProxy__TabooLibVelocityMain";
+        BuildResult result = run(root, "jar");
+        try (JarFile file = new JarFile(jar.toFile());
+             URLClassLoader provider = new URLClassLoader(new URL[]{root.resolve("build/classes/java/main").toUri().toURL()}, null);
+             URLClassLoader consumer = new URLClassLoader(new URL[]{jar.toUri().toURL()}, provider)) {
+            requireVelocityDescriptor(file, main, "taboolib", false, result);
+            String bukkit = readJarText(file, "plugin.yml");
+            require(bukkit.contains("main: fixture.LodestoneProxy__TabooLibMain") && hasYamlDependency(bukkit, "depend", "TabooLib"),
+                    "多平台共享包应保留独立的 Bukkit 入口和依赖名", result);
+            requireJarEntry(file, "fixture/LodestoneProxy__TabooLibMain.class");
+            Class<?> entry = consumer.loadClass(main);
+            require(entry.getClassLoader() == consumer && entry.getSuperclass() == provider.loadClass("taboolib.platform.VelocityPlugin"),
+                    "Velocity 共享入口应归消费者并继承提供者的入口", result);
+            Class<? extends Annotation> plugin = provider.loadClass("com.velocitypowered.api.plugin.Plugin").asSubclass(Annotation.class);
+            Annotation annotation = entry.getAnnotation(plugin);
+            require(annotation != null && "lodestoneproxy".equals(plugin.getMethod("id").invoke(annotation)),
+                    "Velocity 入口注解未使用消费者的插件标识", result);
+            Constructor<?> ctor = entry.getConstructor(provider.loadClass("com.velocitypowered.api.proxy.ProxyServer"),
+                    provider.loadClass("org.slf4j.Logger"), Path.class);
+            require(ctor.isAnnotationPresent(provider.loadClass("com.google.inject.Inject").asSubclass(Annotation.class))
+                            && ctor.getParameters()[2].isAnnotationPresent(provider.loadClass(
+                            "com.velocitypowered.api.plugin.annotation.DataDirectory").asSubclass(Annotation.class)),
+                    "Velocity 入口缺少注入注解或数据目录限定符", result);
+            Object instance = ctor.newInstance(null, null, root);
+            require(entry.getField("path").get(instance) == root, "数据目录没有传给平台父类", result);
+        }
+
+        write(root, "build.gradle", shared + "taboolib { env { sharedTabooLibFallback = true; sharedTabooLibProviderName = 'MyLib' } }\n");
+        result = run(root, "jar");
+        try (JarFile file = new JarFile(jar.toFile())) {
+            requireVelocityDescriptor(file, main, "mylib", true, result);
+        }
+        write(root, "build.gradle", script + "taboolib { env { bundleModules = true } }\n");
+        result = run(root, "jar");
+        try (JarFile file = new JarFile(jar.toFile())) {
+            requireVelocityDescriptor(file, "fixture.taboolib.platform.VelocityPlugin", null, false, result);
+            require(file.getJarEntry(main.replace('.', '/') + ".class") == null, "独立包不应生成共享入口", result);
+        }
+        String custom = "{\"main\":\"fixture.CustomProxy\"}";
+        write(root, "src/main/resources/velocity-plugin.json", custom);
+        write(root, "build.gradle", shared + "taboolib { version { skipPlatformFile = true } }\n");
+        result = run(root, "jar");
+        try (JarFile file = new JarFile(jar.toFile())) {
+            require(custom.equals(readJarText(file, "velocity-plugin.json")) && file.getJarEntry(main.replace('.', '/') + ".class") == null,
+                    "自定义 Velocity 描述符和入口应保持原样", result);
+        }
     }
 
     private static void requireInvalidMode(Path parent, Path repository, String name, String options, String conflicting) throws Exception {
@@ -755,7 +910,7 @@ public final class TabooLibCacheFunctionalTest {
             }
             String pluginYml = readJarText(file, "plugin.yml");
             String expectedMain = shared
-                    ? "fixture." + name.replaceAll("[^A-Za-z0-9_]", "_") + "Plugin"
+                    ? "fixture." + name.replaceAll("[^A-Za-z0-9_]", "_") + "__TabooLibMain"
                     : (originalPackage ? "" : "fixture.") + "taboolib.platform.BukkitPlugin";
             requireJarEntry(file, expectedMain.replace('.', '/') + ".class");
             require(pluginYml.contains("main: " + expectedMain), "外部 IOC 夹具的 plugin.yml 主类不正确：" + name, result);

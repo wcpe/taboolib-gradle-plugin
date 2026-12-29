@@ -38,13 +38,17 @@ taboolib {
 
 | 产物 | 在上述示例中追加的设置 | Bukkit 行为 |
 |---|---|---|
-| 共享瘦包（默认） | 不追加任何设置，或 `env { sharedTabooLib = true }` | 不含框架字节，保留模块声明和原包名。强依赖提供者（默认 `TabooLib`，可用 `env.sharedTabooLibProviderName` 改名），默认严格校验框架、Kotlin 和协程版本。 |
+| 共享瘦包（默认） | 不追加任何设置，或 `env { sharedTabooLib = true }` | 不含框架字节，保留模块声明和原包名。强依赖提供者（默认 `TabooLib`，可用 `env.sharedTabooLibProviderName` 改名），共享部署时需对齐 Kotlin 和协程版本。 |
 | 独立包 | `env { bundleModules = true }` | 内嵌所选框架模块，默认重定位，无需提供者。 |
 | 提供者 | 在独立包的 `version` 块内加 `skipTabooLibRelocate = true` | 保留 `taboolib.*` 供共享，插件名须与消费者配置一致。 |
 | 传统按需下载 | `env { sharedTabooLib = false }` | 关闭共享，沿用运行期按需下载模块的非共享模式。 |
 | 回退变体 | 在共享瘦包的 `env` 块内加 `sharedTabooLibFallback = true` | 软依赖提供者，自带引导代码并自托管，不等于全量内嵌，仍可能下载模块。 |
 
-显式同时设置 `sharedTabooLib = true` 与 `bundleModules = true` 会报错；`sharedTabooLibFallback` 必须搭配共享模式（显式关闭共享后单独开启会报错）。各模式的第三方依赖都可能需要联网下载。共享服务端需手动安装 `TabooLib` 提供者插件；每次框架 GitHub Release 会附带同版本的 `TabooLibProvider-<version>.jar`，更新框架时替换 `plugins/` 中的提供者并重启服务器。
+显式同时设置 `sharedTabooLib = true` 与 `bundleModules = true` 会报错；`sharedTabooLibFallback` 必须搭配共享模式（显式关闭共享后单独开启会报错）。各模式的第三方依赖都可能需要联网下载。共享服务端需按平台安装对应的[提供者插件](https://github.com/wcpe/taboolib/blob/main/docs/provider.md)。
+
+自动生成平台描述符时，每个共享消费者都拥有自己的引导类。Bukkit 和 Folia 使用 `__TabooLibMain` 后缀，依赖 `TabooLib`。Velocity 使用 `__TabooLibVelocityMain` 后缀，注入代理、日志和数据目录，依赖 ID 为 `taboolib`。已有业务类可以继续命名为 `插件名Plugin`。若重定位后仍与引导类同名，构建会报告冲突路径。
+
+设置 `skipPlatformFile = true` 后，插件需自行提供入口和描述符。Velocity 共享包应在 `velocity-plugin.json` 中声明必需依赖 `{"id":"taboolib","optional":false}`，且入口继承 `taboolib.platform.VelocityPlugin`。
 
 ## 版本说明
 
