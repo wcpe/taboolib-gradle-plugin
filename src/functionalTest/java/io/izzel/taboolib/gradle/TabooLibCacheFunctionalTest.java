@@ -5,6 +5,7 @@ import com.google.gson.JsonParser;
 import org.gradle.testkit.runner.BuildResult;
 import org.gradle.testkit.runner.GradleRunner;
 import org.gradle.testkit.runner.TaskOutcome;
+import org.yaml.snakeyaml.Yaml;
 
 import java.io.File;
 import java.lang.annotation.Annotation;
@@ -17,6 +18,8 @@ import javax.tools.ToolProvider;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.jar.JarEntry;
@@ -666,6 +669,7 @@ public final class TabooLibCacheFunctionalTest {
         writeExternalIocMavenArtifact(repository);
         requireSharedBukkitEntry(parent, repository);
         requireSharedVelocityEntry(parent);
+        requireSharedProxyEntries(parent);
         requireSharedKotlinPackaging(parent);
         for (Packaging mode : Packaging.values()) {
             requireSharedExternalIocVariant(parent, repository, mode);
@@ -818,6 +822,65 @@ public final class TabooLibCacheFunctionalTest {
         try (JarFile file = new JarFile(jar.toFile())) {
             require(custom.equals(readJarText(file, "velocity-plugin.json")) && file.getJarEntry(main.replace('.', '/') + ".class") == null,
                     "自定义 Velocity 描述符和入口应保持原样", result);
+        }
+    }
+
+    /** 同一消费包的四个描述符必须各自指向正确的引导类，平台限定依赖不得影响其他入口。 */
+    private static void requireSharedProxyEntries(Path parent) throws Exception {
+        Path root = parent.resolve("shared-proxy-entries");
+        write(root, "settings.gradle", "rootProject.name = 'Bridge'\n");
+        write(root, "gradle.properties", "org.gradle.jvmargs=-Xmx512m\norg.gradle.workers.max=2\n");
+        String[] platforms = {"Bungee", "AfyBroker"};
+        String[] descriptors = {"bungee.yml", "broker.yml"};
+        for (String platform : platforms) {
+            write(root, "src/main/java/taboolib/platform/" + platform + "Plugin.java",
+                    "package taboolib.platform; public class " + platform + "Plugin {}\n");
+        }
+        String script = "plugins { id 'java'; id 'top.wcpe.taboolib' }\n"
+                + "group = 'fixture'; version = '1.0'\n"
+                + "taboolib {\n"
+                + "    env { install('platform-bukkit', 'platform-velocity', 'platform-bungee', 'platform-afybroker') }\n"
+                + "    version { taboolib = null; coroutines = null; skipKotlinRelocate = true }\n"
+                + "}\nconfigurations.compileOnly.dependencies.clear()\n";
+        Path jar = root.resolve("build/libs/Bridge-1.0.jar");
+        write(root, "build.gradle", script + "tasks.jar { exclude 'taboolib/**' }\n"
+                + "taboolib { des.dep.name('TabooLib').with('bukkit') }\n");
+        BuildResult result = run(root, "jar");
+        try (JarFile file = new JarFile(jar.toFile());
+             URLClassLoader provider = new URLClassLoader(new URL[]{root.resolve("build/classes/java/main").toUri().toURL()}, null);
+             URLClassLoader consumer = new URLClassLoader(new URL[]{jar.toUri().toURL()}, provider)) {
+            requireJarEntry(file, "fixture/Bridge__TabooLibMain.class");
+            requireVelocityDescriptor(file, "fixture.Bridge__TabooLibVelocityMain", "taboolib", false, result);
+            for (int i = 0; i < platforms.length; i++) {
+                Map<?, ?> descriptor = new Yaml().load(readJarText(file, descriptors[i]));
+                String main = "fixture.Bridge__TabooLib" + platforms[i] + "Main";
+                require(main.equals(descriptor.get("main")) && Collections.singletonList("TabooLib").equals(descriptor.get("depends"))
+                        && !descriptor.containsKey("softDepends"), descriptors[i] + " 共享入口或依赖不正确", result);
+                Class<?> entry = consumer.loadClass(main);
+                require(entry.getClassLoader() == consumer && entry.getSuperclass() == provider.loadClass("taboolib.platform." + platforms[i] + "Plugin"),
+                        platforms[i] + " 入口必须在消费者内定义并继承提供者的入口", result);
+                entry.getConstructor().newInstance();
+            }
+        }
+        write(root, "build.gradle", script + "taboolib { env { sharedTabooLibFallback = true; sharedTabooLibProviderName = 'MyLib' } }\n");
+        result = run(root, "jar");
+        try (JarFile file = new JarFile(jar.toFile())) {
+            for (String name : descriptors) {
+                Map<?, ?> descriptor = new Yaml().load(readJarText(file, name));
+                require(Collections.singletonList("MyLib").equals(descriptor.get("softDepends")) && !descriptor.containsKey("depends"),
+                        name + " 回退包应软依赖自定义提供者", result);
+            }
+        }
+        write(root, "build.gradle", script + "taboolib { env { bundleModules = true } }\n");
+        result = run(root, "jar");
+        try (JarFile file = new JarFile(jar.toFile())) {
+            for (int i = 0; i < platforms.length; i++) {
+                Map<?, ?> descriptor = new Yaml().load(readJarText(file, descriptors[i]));
+                require(("fixture.taboolib.platform." + platforms[i] + "Plugin").equals(descriptor.get("main"))
+                                && !descriptor.containsKey("depends") && !descriptor.containsKey("softDepends")
+                                && file.getJarEntry("fixture/Bridge__TabooLib" + platforms[i] + "Main.class") == null,
+                        descriptors[i] + " 独立包应使用重定位入口且不依赖提供者", result);
+            }
         }
     }
 

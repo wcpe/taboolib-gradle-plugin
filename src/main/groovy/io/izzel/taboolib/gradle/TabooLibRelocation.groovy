@@ -24,7 +24,9 @@ import java.util.jar.JarFile
 /** 重定位配置与处理器只持普通数据，可安全保存到 Gradle 配置缓存。 */
 class TabooLibRelocation implements Serializable {
 
-    private static final List<Platforms> SHARED_ENTRY_PLATFORMS = [Platforms.BUKKIT, Platforms.VELOCITY].asImmutable()
+    private static final List<Platforms> SHARED_ENTRY_PLATFORMS = [
+            Platforms.BUKKIT, Platforms.BUNGEE, Platforms.VELOCITY, Platforms.AFYBROKER
+    ].asImmutable()
 
     boolean enabled = true
 
@@ -175,11 +177,11 @@ class TabooLibRelocation implements Serializable {
         return Platforms.values().findAll { modules.contains(it.module) }.collectEntries { platform ->
             // 共享模式的入口必须由消费者自己的类加载器定义。任务输入和产物使用同一份描述符。
             byte[] bytes
-            if (sharedTabooLib && platform == Platforms.BUKKIT) {
-                bytes = platform.builder.buildWithMain(pluginDescription, projectName, projectVersion, sharedMainClass(platform))
-            } else if (sharedTabooLib && platform == Platforms.VELOCITY) {
+            if (sharedTabooLib && platform == Platforms.VELOCITY) {
                 bytes = platform.builder.buildWithMain(pluginDescription, projectName, projectVersion, sharedMainClass(platform),
                         sharedTabooLibProviderName, sharedTabooLibFallback)
+            } else if (sharedTabooLib && SHARED_ENTRY_PLATFORMS.contains(platform)) {
+                bytes = platform.builder.buildWithMain(pluginDescription, projectName, projectVersion, sharedMainClass(platform))
             } else {
                 bytes = platform.builder.build(pluginDescription, projectName, projectGroup, projectVersion, skipTabooLibRelocate)
             }
@@ -209,18 +211,15 @@ class TabooLibRelocation implements Serializable {
         if (existing.any { it.with == null }) {
             return
         }
-        // 只为代理声明的依赖不能替代 Bukkit 的加载顺序。避免在其他平台重复注入。
-        if (existing && (!modules.contains(Platforms.BUKKIT.module) || existing.any { it.with.equalsIgnoreCase('bukkit') })) {
+        if (!existing) {
+            pluginDescription.dep.name(provider).optional(sharedTabooLibFallback)
             return
         }
-        def dep = pluginDescription.dep.name(provider)
-        if (existing) {
-            dep.with('bukkit')
-        }
-        // 回退内嵌变体自我托管能力完整，提供者缺席也能运行：softdepend；
-        // 瘦消费者没有提供者必然类链接失败：depend（默认语义，不设 optional）
-        if (sharedTabooLibFallback) {
-            dep.optional(true)
+        // 针对单个平台的显式依赖只覆盖该平台，其余入口仍需各自的加载顺序。
+        for (Platforms platform : SHARED_ENTRY_PLATFORMS) {
+            if (modules.contains(platform.module) && !existing.any { it.with.equalsIgnoreCase(platform.key) }) {
+                pluginDescription.dep.name(provider).with(platform.key.toLowerCase(Locale.ROOT)).optional(sharedTabooLibFallback)
+            }
         }
     }
 
@@ -498,7 +497,7 @@ class TabooLibRelocation implements Serializable {
     }
 
     /**
-     * 两个平台的引导类分别命名，避免多平台产物中入口互相覆盖或与业务类 XxxPlugin 冲突。
+     * 各平台的引导类分别命名，避免多平台产物中入口互相覆盖或与业务类 XxxPlugin 冲突。
      * 组名为空（未设置 group 的最小工程）时不能拼出前导点——那会产生非法类名，
      * Paper 加载时直接反射失败。
      */
@@ -506,14 +505,14 @@ class TabooLibRelocation implements Serializable {
         String name = pluginDescription?.name ?: projectName
         String simple = (name ?: 'Plugin').replaceAll('[^A-Za-z0-9_]', '_')
         String group = (projectGroup ?: '').trim()
-        String suffix = platform == Platforms.VELOCITY ? '__TabooLibVelocityMain' : '__TabooLibMain'
+        String suffix = platform == Platforms.BUKKIT ? '__TabooLibMain' : "__TabooLib${platform.key}Main"
         return (group.isEmpty() ? '' : group + '.') + simple + suffix
     }
 
-    /** Bukkit 用无参构造，Velocity 由 Guice 注入三个参数，均直接转交对应平台的父类。 */
+    /** Velocity 由 Guice 注入三个参数，其他平台均调用对应父类的无参构造。 */
     byte[] buildSharedMainClass(Platforms platform = Platforms.BUKKIT) {
         boolean velocity = platform == Platforms.VELOCITY
-        String parent = velocity ? 'taboolib/platform/VelocityPlugin' : 'taboolib/platform/BukkitPlugin'
+        String parent = "taboolib/platform/${platform.key}Plugin"
         String constructor = velocity
                 ? '(Lcom/velocitypowered/api/proxy/ProxyServer;Lorg/slf4j/Logger;Ljava/nio/file/Path;)V'
                 : '()V'

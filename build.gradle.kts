@@ -78,6 +78,7 @@ dependencies {
     "embed"(kotlin("stdlib"))
     add(functionalTestSourceSet.implementationConfigurationName, gradleTestKit())
     add(functionalTestSourceSet.implementationConfigurationName, gson)
+    add(functionalTestSourceSet.implementationConfigurationName, "org.yaml:snakeyaml:2.2")
     kotlinPluginTestRuntime("org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.24")
 }
 
