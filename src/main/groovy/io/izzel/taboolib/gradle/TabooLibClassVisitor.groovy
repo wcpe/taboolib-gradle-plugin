@@ -14,6 +14,8 @@ class TabooLibClassVisitor extends ClassVisitor {
 
     boolean skipTabooLibRelocate
 
+    RelocateRemapper sharedKotlinRemapper
+
     Map<String, String> relocations
 
     String projectName
@@ -62,6 +64,9 @@ class TabooLibClassVisitor extends ClassVisitor {
         // Metadata
         if (!skipTabooLibRelocate && descriptor == "Lkotlin/Metadata;") {
             return new KotlinMetaAnnotationVisitor(super.visitAnnotation(descriptor, visible), projectGroup, relocations)
+        }
+        if (sharedKotlinRemapper != null && descriptor == "Lkotlin/Metadata;") {
+            return KotlinMetaAnnotationVisitor.shared(super.visitAnnotation(descriptor, visible), sharedKotlinRemapper)
         }
         // 其他
         return super.visitAnnotation(descriptor, visible)

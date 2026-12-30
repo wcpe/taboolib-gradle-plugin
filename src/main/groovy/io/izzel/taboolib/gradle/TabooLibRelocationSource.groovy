@@ -216,10 +216,12 @@ class TabooLibRelocationSource implements Serializable {
             relocations['taboolib'] = root + '.taboolib'
         }
         if (!skipKotlinRelocateValue && compactKotlinVersion != null) {
-            relocations['kotlin.'] = 'kotlin' + compactKotlinVersion + '.'
+            // 共享包的版本信息记录编译基线。升级提供者时引用路径不变，实际加载版本由提供者决定。
+            boolean sharedRuntime = target.usesSharedKotlinPackages()
+            relocations['kotlin.'] = sharedRuntime ? 'taboolib.kotlin.' : 'kotlin' + compactKotlinVersion + '.'
             if (coroutines != null) {
-                relocations['kotlinx.coroutines.'] = 'kotlin' + compactKotlinVersion +
-                        'x.coroutines' + coroutines.replaceAll("[._-]", "") + '.'
+                relocations['kotlinx.coroutines.'] = sharedRuntime ? 'taboolib.kotlinx.coroutines.' :
+                        'kotlin' + compactKotlinVersion + 'x.coroutines' + coroutines.replaceAll("[._-]", "") + '.'
             }
         }
         target.relocations = relocations
