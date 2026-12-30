@@ -174,7 +174,7 @@ class TabooLibPlugin implements Plugin<Project> {
      * 而 IP 下闭包持有 Project 引用会被判跨项目访问（详见 installDependencies 的注释）。
      */
     private static List coroutinesDependency(Object dependencyHandler, TabooLibExtension tabooExt) {
-        String coroutines = tabooExt.version.coroutines
+        String coroutines = tabooExt.version.effectiveCoroutines(tabooExt.env)
         if (coroutines == null) {
             return []
         }
@@ -343,7 +343,7 @@ class TabooLibPlugin implements Plugin<Project> {
         return new TabooLibRelocationSource(
                 api,
                 project.provider { versions.taboolib },
-                project.provider { versions.coroutines },
+                project.provider { versions.effectiveCoroutines(environment) },
                 project.provider { tabooExt.classifier },
                 project.provider { tabooExt.subproject },
                 project.provider { versions.skipVersionFile },
@@ -355,7 +355,11 @@ class TabooLibPlugin implements Plugin<Project> {
                 project.provider { project.name },
                 project.provider { project.group.toString() },
                 project.provider { project.version.toString() },
-                project.provider { kotlinPluginVersion(project) },
+                project.provider {
+                    // 纯 Java 工程的构建类路径也可能带有 Kotlin 插件，不能用它推断消费者的运行库版本。
+                    versions.usesProviderRuntime(environment) && !project.pluginManager.hasPlugin('org.jetbrains.kotlin.jvm')
+                            ? Version.PROVIDER_KOTLIN : kotlinPluginVersion(project)
+                },
                 project.provider { tabooExt.rootPackage },
                 project.provider { new LinkedHashMap<String, String>(tabooExt.relocation) },
                 project.provider { new ArrayList<String>(tabooExt.exclude) },

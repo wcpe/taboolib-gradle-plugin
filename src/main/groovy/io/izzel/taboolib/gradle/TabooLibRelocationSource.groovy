@@ -1,6 +1,7 @@
 package io.izzel.taboolib.gradle
 
 import io.izzel.taboolib.gradle.description.Description
+import org.gradle.api.InvalidUserDataException
 import org.gradle.api.provider.Provider
 
 /**
@@ -205,6 +206,14 @@ class TabooLibRelocationSource implements Serializable {
 
         target.coroutinesVersion = coroutines
         target.taboolibVersion = version
+        // jar 可能早于用户的配置块实例化，仅校验最终需要重定位的共享产物。
+        if (resolveBundledInits && !target.subproject && target.enabled && !target.excluded &&
+                sharedTabooLibValue && !target.sharedTabooLibFallback && !skipKotlinRelocateValue) {
+            if (rawKotlinVersion != Version.PROVIDER_KOTLIN || (coroutines != null && coroutines != Version.PROVIDER_COROUTINES)) {
+                throw new InvalidUserDataException("[TabooLib] 共享瘦包需要与提供者对齐：Kotlin ${Version.PROVIDER_KOTLIN}、协程 ${Version.PROVIDER_COROUTINES}，" +
+                        "当前 Kotlin ${rawKotlinVersion}、协程 ${coroutines}。请对齐 Kotlin 插件并移除协程版本覆盖，或使用 sharedTabooLib = false 独立打包。")
+            }
+        }
         // 关闭重定位的消费者可能显式提供原包名运行库，不能强行禁用其下载策略。
         target.skipKotlin = skipKotlin.get() || target.sharesKotlinRuntime()
 
