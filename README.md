@@ -41,7 +41,7 @@ taboolib {
 
 | 产物 | 在上述示例中追加的设置 | Bukkit 行为 |
 |---|---|---|
-| 共享瘦包（默认） | 不追加任何设置，或 `env { sharedTabooLib = true }` | 不含框架字节，保留模块声明和原包名。强依赖提供者（默认 `TabooLib`，可用 `env.sharedTabooLibProviderName` 改名），共享部署时需对齐 Kotlin 和协程版本。 |
+| 共享瘦包（默认） | 不追加任何设置，或 `env { sharedTabooLib = true }` | 不含框架字节，保留模块声明和原包名。强依赖提供者（默认 `TabooLib`，可用 `env.sharedTabooLibProviderName` 改名），运行库由提供者统一加载。 |
 | 独立包 | `env { bundleModules = true }` | 内嵌所选框架模块，默认重定位，无需提供者。 |
 | 提供者 | 在独立包的 `version` 块内加 `skipTabooLibRelocate = true` | 保留 `taboolib.*` 供共享，插件名须与消费者配置一致。 |
 | 传统按需下载 | `env { sharedTabooLib = false }` | 关闭共享，沿用运行期按需下载模块的非共享模式。 |
@@ -49,11 +49,15 @@ taboolib {
 
 显式同时设置 `sharedTabooLib = true` 与 `bundleModules = true` 会报错；`sharedTabooLibFallback` 必须搭配共享模式（显式关闭共享后单独开启会报错）。各模式的第三方依赖都可能需要联网下载。每个需要共享框架的进程都需安装一份[提供者插件](https://github.com/wcpe/taboolib/blob/main/docs/provider.md)。从框架 6.4.7 起，Bukkit（含 Folia）、BungeeCord、Velocity 和 AfyBroker 共用一份 `TabooLibProvider-<版本>.jar`。
 
-启用 Kotlin 重定位的共享瘦包会排除目标版本的 Kotlin 标准库和协程副本，并写入 `skip-kotlin-download=true`。官方提供者使用 Kotlin `2.3.21` 和协程 `1.8.1`。使用 3.0.2 时需显式配置上例的协程版本。
+### 共享运行库的包名和升级
 
-当前开发版默认将共享瘦包的编译依赖、测试依赖和协程引用统一到 `1.8.1`。Kotlin/JVM 工程应使用 Kotlin Gradle 插件 `2.3.21`。共享包若使用其他 Kotlin 版本或显式指定不匹配的协程版本，构建将提示如何调整。纯 Java 消费者按提供者版本重定位，不受构建类路径上 Kotlin 插件的影响。迁移旧共享包时请重新构建。
+**首次迁移要同步升级构建插件和提供者。** 上面的 3.0.2 / 6.4.7 示例生成带版本的包名，例如 `kotlin2321`。改用固定包名时，请用新版构建插件重打所有引用旧包名的共享消费者，停服后一并更换 Provider 和消费者。只换其中一侧可能在插件启用或执行挂起函数时缺类。
 
-独立包和回退包沿用自身的 Kotlin 版本，协程默认仍为 `1.7.3`。需要在同一进程混用不同协程版本时，使用已支持单独加载协程的框架重新打包独立插件。关闭 Kotlin 重定位时保留原包名与下载设置，显式设置 `coroutines = null` 表示由工程自行管理协程。`kotlin/Metadata` 等原包名注解保持不变。
+启用 Kotlin 重定位的共享瘦包和自建提供者在 `META-INF/taboolib/version.properties` 写入 `kotlin-relocation=shared`。字节码中的 Kotlin 和协程引用使用 `taboolib.kotlin.*` 与 `taboolib.kotlinx.coroutines.*`。共享瘦包排除这两套包名下的运行库实现并关闭自行下载，自建提供者保留自己的下载策略。
+
+共享工程默认使用协程 `1.8.1` 作为编译和测试依赖。显式选择旧版协程或较旧的 Kotlin/JVM 编译器仍会生成相同的共享包名。版本文件记录编译基线，实际版本由提供者决定。升级运行库时，若消费者使用的框架接口、Kotlin 与协程 API 仍保持二进制兼容，可直接保留消费者 JAR。请用实际调用和回调验证兼容性。
+
+独立内嵌、按需加载及回退包继续使用版本化包名，例如 `kotlin2321` 与 `kotlin2321x.coroutines173`，协程默认仍为 `1.7.3`。关闭 Kotlin 重定位时保留原包名与下载设置，显式设置 `coroutines = null` 表示由工程自行管理协程。`kotlin/Metadata` 等原包名注解保持不变。
 
 自动生成平台描述符时，每个共享消费者都拥有自己的引导类。Bukkit 和 Folia 使用 `__TabooLibMain` 后缀，依赖 `TabooLib`。Velocity 使用 `__TabooLibVelocityMain` 后缀，注入代理、日志和数据目录，依赖 ID 为 `taboolib`。已有业务类可以继续命名为 `插件名Plugin`。若重定位后仍与引导类同名，构建会报告冲突路径。
 

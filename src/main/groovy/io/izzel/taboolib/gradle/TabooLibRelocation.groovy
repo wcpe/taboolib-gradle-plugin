@@ -223,9 +223,15 @@ class TabooLibRelocation implements Serializable {
         }
     }
 
-    /** 仅在消费者引用版本化的运行库时由提供者承载。 */
+    /** 只有瘦消费者跳过下载并排除重复的运行库实现。 */
     boolean sharesKotlinRuntime() {
-        return sharedTabooLib && !sharedTabooLibFallback && !skipKotlinRelocate && kotlinVersion
+        return sharedTabooLib && usesSharedKotlinPackages()
+    }
+
+    /** 自建提供者和瘦消费者需要把相同的运行库引用写入字节码。 */
+    boolean usesSharedKotlinPackages() {
+        return !skipKotlinRelocate && kotlinVersion && !sharedTabooLibFallback &&
+                (sharedTabooLib || (bundleModules && skipTabooLibRelocate))
     }
 
     void relocate(Logger logger) {
@@ -236,6 +242,7 @@ class TabooLibRelocation implements Serializable {
         // 配置
         def mapping = relocations.collectEntries { [(it.key.replace('.', '/')), it.value.replace('.', '/')] }
         def remapper = new RelocateRemapper(relocations, mapping as Map<String, String>)
+        boolean sharedPackages = usesSharedKotlinPackages()
         String kotlinPackage = sharesKotlinRuntime() ? mapping['kotlin/'] : null
         String coroutinesPackage = kotlinPackage && coroutinesVersion ? mapping['kotlinx/coroutines/'] : null
 
@@ -261,9 +268,8 @@ class TabooLibRelocation implements Serializable {
                     if (exclude.stream().any { String e -> path.startsWith(e) }) {
                         return
                     }
-                    // 同一版本的运行库只由提供者定义。按最终路径判断，保留原包名注解、
-                    // 其他版本的依赖及未交给框架重定位的协程。
-                    if (kotlinPackage && path.startsWith('kotlin')) {
+                    // 共享运行库只由提供者定义。排除原始和已重定位的副本，保留原包名注解和手动管理的依赖。
+                    if (kotlinPackage && (path.startsWith('kotlin') || path.startsWith('taboolib/kotlin'))) {
                         String mapped = remapper.map(path)
                         if (mapped.startsWith(kotlinPackage) || (coroutinesPackage && mapped.startsWith(coroutinesPackage))) {
                             return
@@ -279,6 +285,7 @@ class TabooLibRelocation implements Serializable {
                             def reader = new ClassReader(bytes)
                             def writer = new ClassWriter(0)
                             def visitor = new TabooLibClassVisitor(writer, deleteCode, skipTabooLibRelocate, relocations, projectName, projectVersion, projectGroup, api)
+                            if (sharedPackages) visitor.sharedKotlinRemapper = threadRemapper
                             def rem = new ClassRemapper(visitor, threadRemapper)
                             threadRemapper.remapper = rem
                             reader.accept(rem, 0)
@@ -580,10 +587,10 @@ class TabooLibRelocation implements Serializable {
 
     byte[] buildVersion() {
         def file = Builder.startBukkitFile()
-        // kotlin 始终写真实版本：该值同时驱动运行时重定向命名空间（kotlin<版本数字>），
-        // 写成 null 会把框架模块重定向到不存在的 kotlinnull 包导致启动崩溃。
-        // 「不下载 Kotlin 环境」由独立开关 skip-kotlin-download 表达（skipKotlin  DSL 开关），
-        // 二者解耦后内嵌重定向场景才能成立。
+        // 共享瘦包保留编译版本，独立包还会使用版本号生成运行库包名。
+        if (usesSharedKotlinPackages()) {
+            file.add("kotlin-relocation=shared")
+        }
         file.addAll([
                 "kotlin=" + kotlinVersion,
                 "kotlin-coroutines=" + coroutinesVersion,

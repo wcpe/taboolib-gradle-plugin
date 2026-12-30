@@ -5,7 +5,7 @@ import org.jetbrains.annotations.Nullable
 
 class Version {
 
-    /** 官方共享提供者的运行库版本。独立包和回退包保留原来的默认值。 */
+    /** 共享包的默认编译基线。运行库版本由提供者管理，独立包和回退包保留原来的默认值。 */
     static final String PROVIDER_KOTLIN = '2.3.21'
     static final String PROVIDER_COROUTINES = '1.8.1'
 
@@ -21,7 +21,9 @@ class Version {
     }
 
     boolean usesProviderRuntime(Env env) {
-        return env.sharedTabooLib && !env.sharedTabooLibFallback && !skipKotlinRelocate
+        // 自建提供者保留 taboolib.* 并内嵌模块，使用相同包名但仍须自行准备依赖。
+        return !skipKotlinRelocate && !env.sharedTabooLibFallback &&
+                (env.sharedTabooLib || (env.bundleModules && skipTabooLibRelocate))
     }
 
     /** 在工程完成配置后选取版本。显式 null 表示由调用方管理协程。 */

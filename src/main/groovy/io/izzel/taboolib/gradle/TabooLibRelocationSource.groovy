@@ -1,7 +1,6 @@
 package io.izzel.taboolib.gradle
 
 import io.izzel.taboolib.gradle.description.Description
-import org.gradle.api.InvalidUserDataException
 import org.gradle.api.provider.Provider
 
 /**
@@ -206,14 +205,6 @@ class TabooLibRelocationSource implements Serializable {
 
         target.coroutinesVersion = coroutines
         target.taboolibVersion = version
-        // jar 可能早于用户的配置块实例化，仅校验最终需要重定位的共享产物。
-        if (resolveBundledInits && !target.subproject && target.enabled && !target.excluded &&
-                sharedTabooLibValue && !target.sharedTabooLibFallback && !skipKotlinRelocateValue) {
-            if (rawKotlinVersion != Version.PROVIDER_KOTLIN || (coroutines != null && coroutines != Version.PROVIDER_COROUTINES)) {
-                throw new InvalidUserDataException("[TabooLib] 共享瘦包需要与提供者对齐：Kotlin ${Version.PROVIDER_KOTLIN}、协程 ${Version.PROVIDER_COROUTINES}，" +
-                        "当前 Kotlin ${rawKotlinVersion}、协程 ${coroutines}。请对齐 Kotlin 插件并移除协程版本覆盖，或使用 sharedTabooLib = false 独立打包。")
-            }
-        }
         // 关闭重定位的消费者可能显式提供原包名运行库，不能强行禁用其下载策略。
         target.skipKotlin = skipKotlin.get() || target.sharesKotlinRuntime()
 
@@ -225,10 +216,12 @@ class TabooLibRelocationSource implements Serializable {
             relocations['taboolib'] = root + '.taboolib'
         }
         if (!skipKotlinRelocateValue && compactKotlinVersion != null) {
-            relocations['kotlin.'] = 'kotlin' + compactKotlinVersion + '.'
+            // 共享包的版本信息记录编译基线。升级提供者时引用路径不变，实际加载版本由提供者决定。
+            boolean sharedRuntime = target.usesSharedKotlinPackages()
+            relocations['kotlin.'] = sharedRuntime ? 'taboolib.kotlin.' : 'kotlin' + compactKotlinVersion + '.'
             if (coroutines != null) {
-                relocations['kotlinx.coroutines.'] = 'kotlin' + compactKotlinVersion +
-                        'x.coroutines' + coroutines.replaceAll("[._-]", "") + '.'
+                relocations['kotlinx.coroutines.'] = sharedRuntime ? 'taboolib.kotlinx.coroutines.' :
+                        'kotlin' + compactKotlinVersion + 'x.coroutines' + coroutines.replaceAll("[._-]", "") + '.'
             }
         }
         target.relocations = relocations
