@@ -4,7 +4,7 @@
 
 ## 构件仓库
 
-**目标版（尚未发布）**：插件 ID `top.wcpe.taboolib`，实现构件 `top.wcpe.taboolib:taboolib-gradle-plugin:3.0.0`，插件标记 `top.wcpe.taboolib:top.wcpe.taboolib.gradle.plugin:3.0.0`。框架模块同组、独立版本，例如 `top.wcpe.taboolib:common:6.4.0`。
+[3.0.2 正式版](https://github.com/wcpe/taboolib-gradle-plugin/releases/tag/v3.0.2) 使用插件 ID `top.wcpe.taboolib`，实现构件 `top.wcpe.taboolib:taboolib-gradle-plugin:3.0.2`，插件标记 `top.wcpe.taboolib:top.wcpe.taboolib.gradle.plugin:3.0.2`。框架模块同组、独立版本，例如 `top.wcpe.taboolib:common:6.4.7`。
 
 新插件不回退到 `io.izzel.taboolib` 分组。旧工程可继续使用旧 ID `io.izzel.taboolib` 和对应的 `2.0.39-wcpe.N` 系列插件，已发布版本见 [Releases](https://github.com/wcpe/taboolib-gradle-plugin/releases/latest)。
 
@@ -21,16 +21,19 @@ pluginManagement {
 }
 ```
 
-目标版发布后，在已有 Kotlin/JVM 工程的 `build.gradle.kts` 中应用新 ID。DSL 导入不变，仍须用 `version.taboolib` 显式指定框架版本：
+在已有 Kotlin/JVM 工程的 `build.gradle.kts` 中应用新 ID。DSL 导入不变，仍须用 `version.taboolib` 显式指定框架版本：
 
 ```kotlin
 import io.izzel.taboolib.gradle.*
 
-plugins { id("top.wcpe.taboolib") version "3.0.0" }
+plugins { id("top.wcpe.taboolib") version "3.0.2" }
 
 taboolib {
     env { install(Basic, Bukkit) }
-    version { taboolib = "6.4.0" }
+    version {
+        taboolib = "6.4.7"
+        coroutines = "1.8.1"
+    }
 }
 ```
 
@@ -44,13 +47,15 @@ taboolib {
 | 传统按需下载 | `env { sharedTabooLib = false }` | 关闭共享，沿用运行期按需下载模块的非共享模式。 |
 | 回退变体 | 在共享瘦包的 `env` 块内加 `sharedTabooLibFallback = true` | 软依赖提供者，自带引导代码并自托管，不等于全量内嵌，仍可能下载模块。 |
 
-显式同时设置 `sharedTabooLib = true` 与 `bundleModules = true` 会报错；`sharedTabooLibFallback` 必须搭配共享模式（显式关闭共享后单独开启会报错）。各模式的第三方依赖都可能需要联网下载。共享服务端需按平台安装对应的[提供者插件](https://github.com/wcpe/taboolib/blob/main/docs/provider.md)。
+显式同时设置 `sharedTabooLib = true` 与 `bundleModules = true` 会报错；`sharedTabooLibFallback` 必须搭配共享模式（显式关闭共享后单独开启会报错）。各模式的第三方依赖都可能需要联网下载。每个需要共享框架的进程都需安装一份[提供者插件](https://github.com/wcpe/taboolib/blob/main/docs/provider.md)。从框架 6.4.7 起，Bukkit（含 Folia）、BungeeCord、Velocity 和 AfyBroker 共用一份 `TabooLibProvider-<版本>.jar`。
 
 启用 Kotlin 重定位的共享瘦包会排除目标版本的 Kotlin 标准库和协程副本，并写入 `skip-kotlin-download=true`。部署时请确保提供者能加载匹配的版本。使用 Kotlin `2.3.21` 和协程 `1.8.1` 的提供者时，消费者也应使用 Kotlin Gradle 插件 `2.3.21` 并显式配置 `version { coroutines = "1.8.1" }`。其他版本已重定位的类、`kotlin/Metadata` 等原包名注解仍保留。设置 `coroutines = null` 后由工程自行管理协程。关闭 Kotlin 重定位、使用独立包或回退包时，显式内嵌的运行库与原有下载设置保持不变。
 
 自动生成平台描述符时，每个共享消费者都拥有自己的引导类。Bukkit 和 Folia 使用 `__TabooLibMain` 后缀，依赖 `TabooLib`。Velocity 使用 `__TabooLibVelocityMain` 后缀，注入代理、日志和数据目录，依赖 ID 为 `taboolib`。已有业务类可以继续命名为 `插件名Plugin`。若重定位后仍与引导类同名，构建会报告冲突路径。
 
-设置 `skipPlatformFile = true` 后，插件需自行提供入口和描述符。Velocity 共享包应在 `velocity-plugin.json` 中声明必需依赖 `{"id":"taboolib","optional":false}`，且入口继承 `taboolib.platform.VelocityPlugin`。
+从构建插件 3.0.2 起，BungeeCord 和 AfyBroker 共享消费者也会自动生成独立入口。选择 `install(Basic, BungeeCord)` 时，`bungee.yml` 指向 `__TabooLibBungeeMain` 入口。选择 `install(Basic, AfyBroker)` 时，`broker.yml` 指向 `__TabooLibAfyBrokerMain` 入口。两者都默认声明 `depends: [TabooLib]`，回退包使用 `softDepends`。同一工程安装多个平台时，每个平台生成自己的入口。
+
+设置 `skipPlatformFile = true` 后，插件需自行提供入口和描述符。使用 3.0.1 向通用 Provider 迁移时，BungeeCord 或 AfyBroker 共享消费者应在自己的 JAR 内提供继承 `taboolib.platform.BungeePlugin` 或 `taboolib.platform.AfyBrokerPlugin` 的无参入口子类。Velocity 共享包应在 `velocity-plugin.json` 中声明必需依赖 `{"id":"taboolib","optional":false}`，且入口继承 `taboolib.platform.VelocityPlugin`。
 
 ## 版本说明
 

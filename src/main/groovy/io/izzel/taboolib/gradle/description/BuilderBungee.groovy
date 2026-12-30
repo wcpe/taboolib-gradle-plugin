@@ -4,15 +4,14 @@ class BuilderBungee extends Builder {
 
     @Override
     byte[] build(Description description, String projectName, String projectGroup, String projectVersion, boolean skipTabooLibRelocate) {
+        String main = skipTabooLibRelocate ? 'taboolib.platform.BungeePlugin' : "${projectGroup}.taboolib.platform.BungeePlugin"
+        return buildWithMain(description, projectName, projectVersion, main)
+    }
+
+    byte[] buildWithMain(Description description, String projectName, String projectVersion, String main) {
         def body = startBukkitFile()
         body += "name: ${description.name ?: projectName}"
-
-        if (skipTabooLibRelocate) {
-            body += "main: taboolib.platform.BungeePlugin"
-        } else {
-            body += "main: ${projectGroup}.taboolib.platform.BungeePlugin"
-        }
-
+        body += "main: ${main}"
         body += "version: ${projectVersion}"
         write(body, description.lin.links['homepage'], 'website')
         writeLine(body)
