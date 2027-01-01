@@ -2,10 +2,15 @@ package io.izzel.taboolib.gradle
 
 import io.izzel.taboolib.gradle.description.Platforms
 import org.gradle.api.GradleException
+import org.gradle.api.InvalidUserDataException
+import org.gradle.api.tasks.bundling.Zip
+import org.gradle.api.artifacts.repositories.MavenArtifactRepository
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.file.DuplicatesStrategy
 import org.gradle.api.provider.Provider
+import org.gradle.api.file.RegularFile
+import org.gradle.api.tasks.TaskProvider
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.jvm.tasks.Jar
 import org.jetbrains.kotlin.gradle.plugin.KotlinPluginWrapperKt
@@ -38,31 +43,11 @@ class TabooLibPlugin implements Plugin<Project> {
 
     @Override
     void apply(Project project) {
-        // 添加仓库
-        //
-        // 这里要区分两件事：
-        // 1. 上游仓库必须存在且排在前面 —— NMS 平台工件（ink.ptms.core:v12004 等）只在
-        //    上游发布，wcpe 上仅有 POM 而无 jar；
-        // 2. wcpe 仓库只负责框架模块的独立分组。
-        //
-        // 顺序不能反：Gradle 在某个仓库拿到 metadata 后即认定 artifact 归属该仓库，
-        // 不会回退到下一个。wcpe 放前面会让 NMS 依赖在「POM 命中、jar 404」处直接失败。
-        // 同理，wcpe 必须加内容过滤 —— 否则它同样会截断其它分组的解析路径。
-        //
-        // 注意 env.repoTabooLib 是运行期自举地址（写进产物 env.properties），
-        // 运行期由 PrimitiveSettings 自动追加本处上游地址兜底，两者职责不同，不可合并。
-        def env = new Env()
-        project.repositories.maven {
-            url = project.uri(env.repoTabooLibUpstream)
-        }
-        project.repositories.maven {
-            url = project.uri(env.repoTabooLib)
-            content {
-                includeGroup(env.repoTabooLibGroup)
-            }
-        }
-        project.repositories.maven {
-            url = project.uri("https://repo.spongepowered.org/maven")
+        // 集中仓库模式的项目必须在应用插件之前决定是否允许项目仓库。
+        def defaults = project.extensions.findByType(TabooLibSettingsPlugin.ProjectDefaults)
+        if (!defaults?.centralRepositories &&
+                project.providers.gradleProperty('taboolib.projectRepositories').getOrElse('true').toBoolean()) {
+            registerRepositories(project)
         }
 
         // 注册扩展
@@ -70,15 +55,45 @@ class TabooLibPlugin implements Plugin<Project> {
 
         // 「构建 API 产物」判定：startParameter 在整次构建内不可变，配置期读取即可，
         // 而请求的任务名本身就是配置缓存键的一部分，不会跨调用串味。
-        def api = project.gradle.startParameter.taskNames.any { it == "taboolibBuildApi" }
+        String apiPath = project.path == ':' ? ':taboolibBuildApi' : project.path + ':taboolibBuildApi'
+        def api = project.gradle.startParameter.taskNames.any {
+            it == 'taboolibBuildApi' || it == apiPath || it == apiPath.substring(1)
+        }
 
         // 注册配置
-        def taboo = project.configurations.maybeCreate('taboo')     // 这个名字起的着实二逼
-        def include = project.configurations.maybeCreate('include') // 这个代替 "taboo"
+        def taboo = project.configurations.maybeCreate('taboo')
+        def include = project.configurations.maybeCreate('include')
 
+        tabooExt.attachDependencies(project.dependencies)
+        defaults?.configure(tabooExt)
         registerAuxiliaryTasks(project, tabooExt)
         installDependencies(project, tabooExt, taboo, include, api)
         wireJarAndRelocation(project, tabooExt, taboo, api)
+    }
+
+    private static void registerRepositories(Project project) {
+        def env = new Env()
+        def repositories = project.repositories
+        // 保留使用者已声明的仓库顺序与过滤规则，避免覆盖平台仓库和企业镜像。
+        def existing = repositories.withType(MavenArtifactRepository).collect {
+            it.url?.toString()?.replaceAll('/+$', '')
+        }
+        if (!existing.contains(env.repoTabooLibUpstream.replaceAll('/+$', ''))) {
+            repositories.maven { url = project.uri(env.repoTabooLibUpstream) }
+        }
+        if (!existing.contains(env.repoTabooLib.replaceAll('/+$', ''))) {
+            repositories.maven {
+                url = project.uri(env.repoTabooLib)
+                content { includeGroup(env.repoTabooLibGroup) }
+            }
+        }
+        if (!existing.contains('https://repo.spongepowered.org/maven')) {
+            repositories.maven {
+                url = project.uri('https://repo.spongepowered.org/maven')
+                // 不向 Sponge 请求 IoC 和其他业务依赖，网络故障时也不会阻断后续仓库。
+                content { includeGroupByRegex('org[.]spongepowered([.].*)?') }
+            }
+        }
     }
 
     /**
@@ -189,19 +204,20 @@ class TabooLibPlugin implements Plugin<Project> {
      * @param forTaboo `true` 取「内联进产物」的那一组，`false` 取「仅编译期」的那一组
      */
     private static List taboolibModuleDependencies(Object dependencyHandler, TabooLibExtension tabooExt,
-                                                   boolean api, boolean forTaboo) {
+                                                   boolean api, boolean forTaboo, boolean embedded = false) {
         Env env = tabooExt.env
-        env.validatePackaging()
+        tabooExt.validatePackaging()
         String version = tabooExt.version.taboolib
         if (version == null) {
             return []
         }
         // 瘦消费者只编译可见；回退变体仍按传统方式内嵌核心模块。
-        boolean slim = env.sharedTabooLib && !env.sharedTabooLibFallback
+        boolean slim = !embedded && env.sharedTabooLib && !env.sharedTabooLibFallback
         // 仅自打包需要把隐式平台实现一起内嵌，其余模式仍由运行期按清单补齐。
-        def modules = env.bundleModules ? TabooLibRelocation.withPlatformImplementations(env.modules) : env.modules
+        boolean bundle = embedded || env.bundleModules
+        def modules = bundle ? TabooLibRelocation.withPlatformImplementations(env.modules) : env.modules
         return modules.findAll { String module ->
-            boolean inline = !slim && (api || env.bundleModules || (isCoreModule(module) && !tabooExt.subproject))
+            boolean inline = !slim && (api || bundle || (isCoreModule(module) && !tabooExt.subproject))
             return inline == forTaboo
         }.collect { String module ->
             dependencyHandler.create("${Env.MODULE_GROUP}:${module}:${version}")
@@ -230,18 +246,40 @@ class TabooLibPlugin implements Plugin<Project> {
         project.pluginManager.withPlugin('java') {
             def jarTaskProvider = project.tasks.named('jar', Jar)
 
+            if (!api) {
+                tabooExt.whenArtifactsConfigured {
+                    jarTaskProvider.configure { Jar jar ->
+                        jar.archiveClassifier.convention(project.provider { tabooExt.primaryClassifier() ?: '' })
+                    }
+                }
+            }
+            def dual = project.provider {
+                tabooExt.validatePackaging()
+                if (api || !tabooExt.env.dualPackaging) return false
+                // enabled 可能通过兼容任务的惰性配置改变，只对实际双包项目实现该任务。
+                if (!tabooTask.get().enabled || relocationConfiguration.excluded) return false
+                if (relocationConfiguration.explicitInJar) {
+                    throw new InvalidUserDataException('[TabooLib] 双包不能同时指定外部 inJar，请通过 jar.from 添加原始内容')
+                }
+                true
+            }
+            def intermediate = project.layout.buildDirectory.file('intermediates/taboolib/original.jar')
+            def original = project.provider { dual.get() ? intermediate.get() : null }
+
             // 兼容入口：直接按名调用 taboolibMainTask 时也要先产出 jar。
             tabooTask.configure { TabooLibMainTask task ->
                 task.dependsOn(jarTaskProvider)
             }
 
             jarTaskProvider.configure { Jar task ->
-                // 内联 taboo 依赖：用 Provider 包装 taboo configuration 的解析，推迟到 task 执行阶段。
+                // 内联 taboo 依赖：用 Provider 包装配置的解析，推迟到任务依赖确定之后。
                 // 之前是 task.from(taboo.collect { ... })——Groovy collect 会立即调用
                 // Configuration.iterator() 触发 cross-project resolve，强制提前 evaluate
                 // 所有 taboo(project(":...")) 引用的上游子项目。Gradle 9 严格的
                 // DefaultMutationGuard 会因此拒绝部分子项目（如 PublishingPlugin
                 // 想注册 afterEvaluate 监听器，但目标 project 已配置完成）。
+                // 工程依赖和复合构建替换都由配置提供生产任务，不能只传解压后的文件路径。
+                task.dependsOn(taboo)
                 task.from(project.provider {
                     taboo.collect { // 在这里打包 "taboo" 依赖
                         // 不要用 File.isDirectory() 判断：那是一次文件系统探测，会让每个依赖产物的
@@ -283,7 +321,7 @@ class TabooLibPlugin implements Plugin<Project> {
                         .withPropertyName('taboolibAdditionalOutput')
                 task.outputs.cacheIf('TabooLib 重定位与元数据已声明为 jar 输入') { true }
 
-                // jar 是最终产物的唯一拥有者：重定位放在 jar 自身末尾，Gradle 保存的是
+                // jar 负责主产物和可选的原始输入：重定位放在 jar 末尾，Gradle 保存的是
                 // 已重定位产物的快照；兼容任务保留入口和配置属性，但不再二次改写输出。
                 //
                 // finalizer 用 Provider 表达条件：空列表 = 不加这条边。Provider 在任务图构建期求值，
@@ -293,9 +331,113 @@ class TabooLibPlugin implements Plugin<Project> {
                 task.finalizedBy(project.provider {
                     tabooExt.subproject ? [] : [mainTaskRef.get()]
                 })
-                task.doLast(new TabooLibRelocateAction(relocationConfiguration, source))
+                task.inputs.property('taboolibDualPackaging', dual)
+                task.outputs.files(project.provider { dual.get() ? [intermediate.get().asFile] : [] })
+                        .withPropertyName('taboolibOriginal')
+                task.doLast(new TabooLibRelocateAction(relocationConfiguration, source, original))
             }
+
+            wireEmbedded(project, tabooExt, jarTaskProvider, dual, intermediate, taboo)
         }
+    }
+
+    private static void wireEmbedded(Project project, TabooLibExtension tabooExt,
+                                     TaskProvider<Jar> jarTaskProvider, Provider<Boolean> dual,
+                                     Provider<RegularFile> intermediate, def taboo) {
+        // 让 Gradle 负责工程替换、变体选择和传递依赖排序。内嵌模块不会回流到共享包的配置。
+        def handler = project.dependencies
+        def modules = project.configurations.dependencyScope('taboolibEmbeddedModules') {
+            it.dependencies.addAllLater(project.provider {
+                dual.get() ? taboolibModuleDependencies(handler, tabooExt, false, true, true) : []
+            })
+        }
+        def embeddedClasspath = project.configurations.resolvable('taboolibEmbeddedClasspath') {
+            it.extendsFrom(taboo, modules.get())
+        }
+        // 独立任务只消费原始内容和框架模块，不读取或覆盖共享成品。
+        def embeddedTask = project.tasks.register('taboolibEmbeddedJar', Zip) { Zip task ->
+            task.group = 'taboolib'
+            task.description = '从未重定位的业务内容构建独立内嵌包'
+            task.onlyIf('已选择共享和内嵌双包') { dual.get() }
+            task.dependsOn(jarTaskProvider)
+            def primary = jarTaskProvider.get()
+            task.destinationDirectory.set(primary.destinationDirectory)
+            task.archiveExtension.set('jar')
+            task.archiveClassifier.set(project.provider { tabooExt.embeddedClassifier() })
+            task.archiveFileName.set(project.provider {
+                String file = primary.archiveFileName.get()
+                String stem = file.lastIndexOf('.') > 0 ? file.substring(0, file.lastIndexOf('.')) : file
+                String primarySuffix = primary.archiveClassifier.orNull
+                if (primarySuffix && stem.endsWith('-' + primarySuffix)) {
+                    stem = stem.substring(0, stem.length() - primarySuffix.length() - 1)
+                }
+                String secondary = stem + '-' + tabooExt.embeddedClassifier() + '.jar'
+                if (secondary.equalsIgnoreCase(file)) {
+                    throw new InvalidUserDataException('[TabooLib] 共享和内嵌产物不能使用相同的文件名')
+                }
+                secondary
+            })
+            task.duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+            task.preserveFileTimestamps = false
+            task.reproducibleFileOrder = true
+            // 不能把主归档已排除的依赖资源重新引入内嵌包。
+            task.exclude(primary.excludes)
+            task.inputs.file(intermediate).withPropertyName('originalJar').withPathSensitivity(PathSensitivity.NONE)
+            // 仅展开内联依赖，业务内容直接从原始归档读取，避免 zipTree 重排自定义资源。
+            def files = embeddedClasspath.get()
+            task.dependsOn(files)
+            task.from(project.provider {
+                files.collect { it.name.endsWith('.jar') ? project.zipTree(it) : project.files(it) }
+            })
+            def configuration = new TabooLibRelocation()
+            def source = relocationSource(project, tabooExt, task, false, true)
+            task.inputs.property('taboolib', project.providers.provider(new TabooLibRelocationInputs(configuration, source)))
+            task.outputs.cacheIf('独立内嵌包的重定位输入已声明') { true }
+            task.doLast(new TabooLibRelocateAction(configuration, source, intermediate, true))
+        }
+
+        def verification = project.tasks.register('verifyTabooLibPackaging', VerifyTabooLibPackaging) { task ->
+            task.group = 'verification'
+            task.description = '核对两个产物的入口、模块清单和运行库映射'
+            task.onlyIf('已选择共享和内嵌双包') { dual.get() }
+            task.sharedJar.set(jarTaskProvider.flatMap { it.archiveFile })
+            task.embeddedJar.set(embeddedTask.flatMap { it.archiveFile })
+            def requested = project.provider {
+                tabooExt.version.skipPlatformFile ? [] : Platforms.values().findAll {
+                    tabooExt.env.modules.contains(it.module)
+                }
+            }
+            task.platforms.set(requested.map { it*.file })
+            task.entries.set(project.provider {
+                def model = new TabooLibRelocation(projectName: project.name, projectGroup: project.group.toString(),
+                        pluginDescription: tabooExt.des)
+                String root = relocationRoot(project, tabooExt).replace('.', '/')
+                requested.get().findAll { TabooLibRelocation.hasSharedEntry(it) }.collectEntries { platform ->
+                    String shared = model.sharedMainClass(platform).replace('.', '/') + '.class'
+                    [(shared): root + '/taboolib/platform/' + platform.key + 'Plugin.class']
+                }
+            })
+            task.moduleList.set(project.provider { TabooLibRelocation.moduleList(tabooExt.env.modules) })
+            task.frameworkVersion.set(project.provider { tabooExt.version.taboolib })
+            task.hasVersion.set(project.provider { !tabooExt.version.skipVersionFile })
+            task.relocateKotlin.set(project.provider { !tabooExt.version.skipKotlinRelocate })
+        }
+        project.tasks.named('assemble').configure { task ->
+            task.dependsOn(project.provider { dual.get() ? [embeddedTask] : [] })
+        }
+        project.tasks.named('check').configure { task ->
+            task.dependsOn(project.provider { dual.get() ? [verification] : [] })
+        }
+    }
+
+    /** 无 group 的独立产物也要使用合法的私有包名，避免出现前导点。 */
+    private static String relocationRoot(Project project, TabooLibExtension extension) {
+        if (extension.rootPackage) return extension.rootPackage
+        String group = project.group.toString()
+        if (!group && extension.env.hasPackaging()) {
+            return 'plugin.' + project.name.replaceAll('[^A-Za-z0-9_]', '_').replaceFirst('^([0-9])', '_$1')
+        }
+        return group
     }
 
     /**
@@ -305,7 +447,7 @@ class TabooLibPlugin implements Plugin<Project> {
      * 因此可以在 `jar.configure` 里安全调用（即使 `jar` 被脚本提前实例化）。
      */
     private static TabooLibRelocationSource relocationSource(Project project, TabooLibExtension tabooExt,
-                                                             Jar jarTask, boolean api) {
+                                                             Zip jarTask, boolean api, boolean embedded = false) {
         def versions = tabooExt.version
         def environment = tabooExt.env
         def archiveLocation = jarTask.archiveFile
@@ -322,18 +464,18 @@ class TabooLibPlugin implements Plugin<Project> {
         // kotlin.jvm 应用时 projectsEvaluated 非法上下文」而整构建失败）。
         // 因此这里另建一个只含 TabooLib 模块坐标的 detached configuration 来取 jar。
         def dependencyHandler = project.dependencies
-        def bundleModules = project.provider { environment.bundleModules }
-        def sharedTabooLib = project.provider { environment.sharedTabooLib }
+        def bundleModules = project.provider { embedded || environment.bundleModules }
+        def sharedTabooLib = project.provider { !embedded && environment.sharedTabooLib }
         def bundledModules = project.configurations.detachedConfiguration()
         bundledModules.transitive = false
         bundledModules.dependencies.addAllLater(project.provider {
-            taboolibModuleDependencies(dependencyHandler, tabooExt, api, true)
+            taboolibModuleDependencies(dependencyHandler, tabooExt, api, true, embedded)
         })
         // 任务输入、输出和末尾动作共用同一份入口清单。只在首次需要时解析，失败则中止打包。
         def bundledInits = project.objects.mapProperty(String, String)
         bundledInits.set(project.provider {
-            environment.validatePackaging()
-            if (!environment.bundleModules || versions.taboolib == null) {
+            tabooExt.validatePackaging()
+            if (!bundleModules.get() || versions.taboolib == null) {
                 return [:]
             }
             return readBundledInits(bundledModules.files)
@@ -344,13 +486,13 @@ class TabooLibPlugin implements Plugin<Project> {
                 api,
                 project.provider { versions.taboolib },
                 project.provider { versions.effectiveCoroutines(environment) },
-                project.provider { tabooExt.classifier },
+                project.provider { embedded ? null : tabooExt.classifier },
                 project.provider { tabooExt.subproject },
                 project.provider { versions.skipVersionFile },
                 project.provider { versions.skipPlatformFile },
                 project.provider { versions.skipKotlin },
                 project.provider { versions.skipKotlinRelocate },
-                project.provider { versions.skipTabooLibRelocate },
+                project.provider { versions.skipTabooLibRelocate || environment.providerRole },
                 deleteCode,
                 project.provider { project.name },
                 project.provider { project.group.toString() },
@@ -360,7 +502,7 @@ class TabooLibPlugin implements Plugin<Project> {
                     versions.usesProviderRuntime(environment) && !project.pluginManager.hasPlugin('org.jetbrains.kotlin.jvm')
                             ? Version.PROVIDER_KOTLIN : kotlinPluginVersion(project)
                 },
-                project.provider { tabooExt.rootPackage },
+                project.provider { relocationRoot(project, tabooExt) },
                 project.provider { new LinkedHashMap<String, String>(tabooExt.relocation) },
                 project.provider { new ArrayList<String>(tabooExt.exclude) },
                 project.provider { new LinkedHashSet<String>(environment.modules) },
@@ -391,6 +533,9 @@ class TabooLibPlugin implements Plugin<Project> {
      * 此时 `skipKotlinRelocate` 通常为 true，不会用到该值。
      */
     private static String kotlinPluginVersion(Project project) {
+        // 设置插件和约定插件可能由不同类加载器加载。以目标项目实际应用的 Kotlin 插件为准。
+        def kotlin = project.plugins.findPlugin('org.jetbrains.kotlin.jvm')
+        if (kotlin != null) return kotlin.pluginVersion
         try {
             return KotlinPluginWrapperKt.getKotlinPluginVersion(project)
         } catch (Throwable ignored) {

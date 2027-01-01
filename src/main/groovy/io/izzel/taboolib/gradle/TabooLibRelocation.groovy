@@ -28,6 +28,10 @@ class TabooLibRelocation implements Serializable {
             Platforms.BUKKIT, Platforms.BUNGEE, Platforms.VELOCITY, Platforms.AFYBROKER
     ].asImmutable()
 
+    static boolean hasSharedEntry(Platforms platform) {
+        return SHARED_ENTRY_PLATFORMS.contains(platform)
+    }
+
     boolean enabled = true
 
     boolean excluded = false
@@ -107,6 +111,8 @@ class TabooLibRelocation implements Serializable {
 
     String projectGroup
 
+    String relocationRoot
+
     String projectVersion
 
     /** 所有会改变最终产物的配置都属于 jar 输入，包含平台描述和重定位规则顺序。 */
@@ -183,7 +189,9 @@ class TabooLibRelocation implements Serializable {
             } else if (sharedTabooLib && SHARED_ENTRY_PLATFORMS.contains(platform)) {
                 bytes = platform.builder.buildWithMain(pluginDescription, projectName, projectVersion, sharedMainClass(platform))
             } else {
-                bytes = platform.builder.build(pluginDescription, projectName, projectGroup, projectVersion, skipTabooLibRelocate)
+                // 自定义 rootPackage 时入口必须指向重定位后的类，不能继续使用原 group。
+                String group = !skipTabooLibRelocate && hasSharedEntry(platform) ? relocationRoot : projectGroup
+                bytes = platform.builder.build(pluginDescription, projectName, group, projectVersion, skipTabooLibRelocate)
             }
             [(platform.file): bytes]
         }
@@ -234,7 +242,37 @@ class TabooLibRelocation implements Serializable {
                 (sharedTabooLib || (bundleModules && skipTabooLibRelocate))
     }
 
-    void relocate(Logger logger) {
+    /**
+     * 原始归档保留了用户的清单、资源顺序及依赖覆盖规则。内嵌依赖按 Gradle 解析顺序展开，
+     * 新增内容放在其下一个已有条目前；没有后继的内容按原顺序追加。重名条目始终由原始归档提供。
+     */
+    private static void visitInputs(File jar, File original, Closure visit) {
+        new JarFile(jar).withCloseable { dependencies ->
+            if (original == null) {
+                dependencies.entries().each { visit(dependencies, it) }
+                return
+            }
+            new JarFile(original).withCloseable { base ->
+                Map<String, List<JarEntry>> before = [:]
+                List<JarEntry> pending = []
+                dependencies.entries().each { JarEntry entry ->
+                    if (!base.getJarEntry(entry.name)) {
+                        pending.add(entry)
+                    } else if (!entry.directory && entry.name != 'META-INF/MANIFEST.MF' && !pending.empty) {
+                        before[entry.name] = pending
+                        pending = []
+                    }
+                }
+                base.entries().each { JarEntry entry ->
+                    before[entry.name]?.each { visit(dependencies, it) }
+                    visit(base, entry)
+                }
+                pending.each { visit(dependencies, it) }
+            }
+        }
+    }
+
+    void relocate(Logger logger, File original = null) {
         if (subproject || !enabled || excluded) {
             return
         }
@@ -259,51 +297,48 @@ class TabooLibRelocation implements Serializable {
             // 收集处理结果（已预压缩），保持顺序
             def results = new ArrayList<Map<String, Object>>()
             def readStart = System.currentTimeMillis()
-            new JarFile(inJar).withCloseable { jarFile ->
-                def entries = Collections.list(jarFile.entries())
-                def futures = new ArrayList<Future>()
-                entries.each { JarEntry jarEntry ->
-                    def path = jarEntry.name
-                    // 忽略用户定义的文件
-                    if (exclude.stream().any { String e -> path.startsWith(e) }) {
+            def futures = new ArrayList<Future>()
+            visitInputs(inJar, original) { JarFile jarFile, JarEntry jarEntry ->
+                def path = jarEntry.name
+                // 忽略用户定义的文件
+                if (exclude.stream().any { String e -> path.startsWith(e) }) {
+                    return
+                }
+                // 共享运行库只由提供者定义。排除原始和已重定位的副本，保留原包名注解和手动管理的依赖。
+                if (kotlinPackage && (path.startsWith('kotlin') || path.startsWith('taboolib/kotlin'))) {
+                    String mapped = remapper.map(path)
+                    if (mapped.startsWith(kotlinPackage) || (coroutinesPackage && mapped.startsWith(coroutinesPackage))) {
                         return
                     }
-                    // 共享运行库只由提供者定义。排除原始和已重定位的副本，保留原包名注解和手动管理的依赖。
-                    if (kotlinPackage && (path.startsWith('kotlin') || path.startsWith('taboolib/kotlin'))) {
-                        String mapped = remapper.map(path)
-                        if (mapped.startsWith(kotlinPackage) || (coroutinesPackage && mapped.startsWith(coroutinesPackage))) {
-                            return
-                        }
-                    }
-                    // 预读字节，避免线程间共享 JarFile InputStream
-                    def bytes = jarFile.getInputStream(jarEntry).withCloseable { it.bytes }
-                    if (path.endsWith(".class")) {
-                        classCount++
-                        futures.add(pool.submit({
-                            // 每个线程创建独立的 remapper 和 visitor
-                            def threadRemapper = new RelocateRemapper(relocations, mapping as Map<String, String>)
-                            def reader = new ClassReader(bytes)
-                            def writer = new ClassWriter(0)
-                            def visitor = new TabooLibClassVisitor(writer, deleteCode, skipTabooLibRelocate, relocations, projectName, projectVersion, projectGroup, api)
-                            if (sharedPackages) visitor.sharedKotlinRemapper = threadRemapper
-                            def rem = new ClassRemapper(visitor, threadRemapper)
-                            threadRemapper.remapper = rem
-                            reader.accept(rem, 0)
-                            // 并行完成 ASM 重写 + 压缩，写入阶段无需再压缩
-                            // 用类名显式限定，避免闭包内被 Gradle 任务动态方法分发拦截
-                            return TabooLibRelocation.toDeflatedEntry(threadRemapper.map(path), writer.toByteArray())
-                        } as Callable<Map<String, Object>>))
-                    } else {
-                        resourceCount++
-                        // 非 class 文件也提交到线程池并行压缩
-                        futures.add(pool.submit({
-                            return TabooLibRelocation.toDeflatedEntry(remapper.map(path), bytes)
-                        } as Callable<Map<String, Object>>))
-                    }
                 }
-                // 按输入条目顺序收集，不能按线程完成先后写 ZIP，否则同输入会产生不同字节。
-                futures.each { results.add(it.get() as Map<String, Object>) }
+                // 预读字节，避免线程间共享 JarFile InputStream
+                def bytes = jarFile.getInputStream(jarEntry).withCloseable { it.bytes }
+                if (path.endsWith(".class")) {
+                    classCount++
+                    futures.add(pool.submit({
+                        // 每个线程创建独立的 remapper 和 visitor
+                        def threadRemapper = new RelocateRemapper(relocations, mapping as Map<String, String>)
+                        def reader = new ClassReader(bytes)
+                        def writer = new ClassWriter(0)
+                        def visitor = new TabooLibClassVisitor(writer, deleteCode, skipTabooLibRelocate, relocations, projectName, projectVersion, projectGroup, api)
+                        if (sharedPackages) visitor.sharedKotlinRemapper = threadRemapper
+                        def rem = new ClassRemapper(visitor, threadRemapper)
+                        threadRemapper.remapper = rem
+                        reader.accept(rem, 0)
+                        // 并行完成 ASM 重写 + 压缩，写入阶段无需再压缩
+                        // 用类名显式限定，避免闭包内被 Gradle 任务动态方法分发拦截
+                        return TabooLibRelocation.toDeflatedEntry(threadRemapper.map(path), writer.toByteArray())
+                    } as Callable<Map<String, Object>>))
+                } else {
+                    resourceCount++
+                    // 非 class 文件也提交到线程池并行压缩
+                    futures.add(pool.submit({
+                        return TabooLibRelocation.toDeflatedEntry(remapper.map(path), bytes)
+                    } as Callable<Map<String, Object>>))
+                }
             }
+            // 按输入条目顺序收集，不能按线程完成先后写 ZIP。
+            futures.each { results.add(it.get() as Map<String, Object>) }
             def asmTime = System.currentTimeMillis() - readStart
             // 串行写入 jar（条目已预压缩，写入阶段为纯 IO）
             def writeStart = System.currentTimeMillis()
@@ -475,9 +510,14 @@ class TabooLibRelocation implements Serializable {
         return result
     }
 
+    static String moduleList(Set<String> modules) {
+        def selected = new TreeSet<String>(withPlatformImplementations(modules))
+        selected.removeIf { it.startsWith('common') }
+        return selected.join(',')
+    }
+
     byte[] buildEnv() {
-        def modulesSet = new TreeSet<String>(withPlatformImplementations(modules))
-        modulesSet.removeIf { i -> i.startsWith("common") }
+        String selected = moduleList(modules)
         def file = Builder.startBukkitFile()
         file.addAll([
                 "debug=" + envDebug,
@@ -495,10 +535,10 @@ class TabooLibRelocation implements Serializable {
                 // 共享模式（瘦消费者）必须保留模块清单：共享框架下 PrimitiveSettings 全局只读
                 // 提供者 jar 的配置，消费者的模块声明靠运行期模块补全机制（ensurePluginModules）
                 // 按自己 jar 的这份清单兜底加载——清空它等于让消费者的额外模块静默缺失。
-                "module=" + (bundleModules ? "" : modulesSet.join(',')),
+                "module=" + (bundleModules ? "" : selected),
                 // 自打包提供者内嵌模块登记：共享框架下消费者按此清单跳过已内嵌模块，
                 // 不再为探测这些模块而下载同名 JAR。
-                "bundled-modules=" + (bundleModules ? modulesSet.join(',') : "")
+                "bundled-modules=" + (bundleModules ? selected : "")
         ])
         return file.join('\n').getBytes(StandardCharsets.UTF_8)
     }

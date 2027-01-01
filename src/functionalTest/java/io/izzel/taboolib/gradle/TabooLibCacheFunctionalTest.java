@@ -40,6 +40,13 @@ public final class TabooLibCacheFunctionalTest {
             requireSharedExternalIocPackaging(root);
             return;
         }
+        if (args.length > 1 && "settings".equals(args[1])) {
+            TabooLibSettingsFunctionalTest.runAll(root);
+            return;
+        }
+        TabooLibPackagingFunctionalTest.runAll(root);
+        if (args.length > 1 && "packaging".equals(args[1])) return;
+        TabooLibSettingsFunctionalTest.runAll(root);
         requireLateArchiveCustomization(root);
         requireExplicitExternalInJar(root);
         requireInPlaceRewrite(root);
@@ -453,7 +460,7 @@ public final class TabooLibCacheFunctionalTest {
         }
     }
 
-    private static void requireJarEntry(JarFile file, String name) {
+    static void requireJarEntry(JarFile file, String name) {
         if (file.getJarEntry(name) == null) {
             throw new AssertionError("JAR 缺少条目：" + name);
         }
@@ -1162,14 +1169,14 @@ public final class TabooLibCacheFunctionalTest {
                 "框架类的内嵌或重定位不正确：" + file.getName() + " " + path, result);
     }
 
-    private static Properties readJarProperties(JarFile file, String name) throws Exception {
+    static Properties readJarProperties(JarFile file, String name) throws Exception {
         Properties properties = new Properties();
         properties.load(new java.io.StringReader(readJarText(file, "META-INF/taboolib/" + name + ".properties")));
         return properties;
     }
 
     /** 本地仓库只提供新分组的框架构件，分别模拟没有入口的平台和有入口的可选模块。 */
-    private static void writeExternalIocMavenArtifact(Path repository) throws Exception {
+    static void writeExternalIocMavenArtifact(Path repository) throws Exception {
         writeExternalMavenArtifact(repository, "top.wcpe.taboolib.ioc", "taboolib-ioc", "1.0",
                 "top.wcpe.taboolib.ioc.bean.BeanContainer", null);
         writeExternalMavenArtifact(repository, "top.wcpe.taboolib", "platform-bukkit", "6.4.0",
@@ -1181,7 +1188,7 @@ public final class TabooLibCacheFunctionalTest {
                 "taboolib.module.fixture.Entry", "main=module.fixture.Entry\nmain-method=init\n");
     }
 
-    private static void writeExternalMavenArtifact(Path repository, String group, String artifact, String version,
+    static void writeExternalMavenArtifact(Path repository, String group, String artifact, String version,
                                                    String className, String extra) throws Exception {
         String groupPath = group.replace('.', '/');
         String artifactPath = groupPath + "/" + artifact + "/" + version + "/" + artifact + "-" + version;
@@ -1249,7 +1256,7 @@ public final class TabooLibCacheFunctionalTest {
         }
     }
 
-    private static String readJarText(JarFile file, String name) throws Exception {
+    static String readJarText(JarFile file, String name) throws Exception {
         JarEntry entry = file.getJarEntry(name);
         if (entry == null) {
             throw new AssertionError("JAR 缺少条目：" + name);
@@ -1280,7 +1287,7 @@ public final class TabooLibCacheFunctionalTest {
                 + "tasks.named('jar') { dependsOn(':library:jar') }\n";
     }
 
-    private static BuildResult run(Path root, String... tasks) {
+    static BuildResult run(Path root, String... tasks) {
         String[] arguments = Arrays.copyOf(tasks, tasks.length + 6);
         arguments[tasks.length] = "--configuration-cache";
         arguments[tasks.length + 1] = "--configuration-cache-problems=fail";
@@ -1298,12 +1305,12 @@ public final class TabooLibCacheFunctionalTest {
         return result;
     }
 
-    private static void requireOutcome(BuildResult result, String task, TaskOutcome expected) {
+    static void requireOutcome(BuildResult result, String task, TaskOutcome expected) {
         require(result.task(task) != null && result.task(task).getOutcome() == expected,
                 task + " 应为 " + expected + "，实际为 " + (result.task(task) == null ? "未运行" : result.task(task).getOutcome()), result);
     }
 
-    private static void require(boolean condition, String message, BuildResult result) {
+    static void require(boolean condition, String message, BuildResult result) {
         if (!condition) {
             throw new AssertionError(message + "\n" + result.getOutput());
         }
@@ -1349,7 +1356,7 @@ public final class TabooLibCacheFunctionalTest {
         }
     }
 
-    private static void write(Path root, String name, String content) throws Exception {
+    static void write(Path root, String name, String content) throws Exception {
         Path path = root.resolve(name);
         Files.createDirectories(path.getParent());
         Files.write(path, content.getBytes(StandardCharsets.UTF_8));

@@ -2,13 +2,22 @@
 
 此分支为 Gradle 9 兼容性修复版本，发布在 WCPE Maven 仓库。
 
-## 构件仓库
+## 按项目结构选择 DSL
 
-[3.0.2 正式版](https://github.com/wcpe/taboolib-gradle-plugin/releases/tag/v3.0.2) 使用插件 ID `top.wcpe.taboolib`，实现构件 `top.wcpe.taboolib:taboolib-gradle-plugin:3.0.2`，插件标记 `top.wcpe.taboolib:top.wcpe.taboolib.gradle.plugin:3.0.2`。框架模块同组、独立版本，例如 `top.wcpe.taboolib:common:6.4.7`。
+本分支新增配置尚未进入正式版。查字段、默认值和旧版写法请看 [Gradle DSL 参考](docs/gradle-dsl.md)。按项目结构接入或用本地 `includeBuild` 试用，请看[单模块、多模块和复合构建示例](docs/gradle-projects.md)。
+
+- 单项目或已有 `buildSrc`、`build-logic` 时，可以继续使用 `top.wcpe.taboolib` 项目插件。用 `role` 声明库和主插件，在项目中读取版本目录和 Gradle 属性。
+- 希望集中管理多个模块时，可在 `settings.gradle.kts` 应用 `top.wcpe.taboolib.settings`。用 `defaults` 声明公共版本和能力，用 `library`、`plugin` 和 `provider` 选择具体项目。聚合根无需应用项目插件。
+- 用 `embedProjects(":api", ":core")` 内联同一构建内的项目，用 `embed("example:common:1.0")` 让 Gradle 解析外部坐标或替换为独立构建。已有 `taboo` 声明继续生效。
+- 同一装配模块可用 `packaging(SHARED, EMBEDDED)` 一次构建两种包。未选择新模式的旧项目沿用原打包方式。
+
+## 已发布版本的构件仓库
+
+[3.1.0 正式版](https://github.com/wcpe/taboolib-gradle-plugin/releases/tag/v3.1.0) 使用插件 ID `top.wcpe.taboolib`，实现构件 `top.wcpe.taboolib:taboolib-gradle-plugin:3.1.0`，插件标记 `top.wcpe.taboolib:top.wcpe.taboolib.gradle.plugin:3.1.0`。框架模块同组、独立版本，例如 `top.wcpe.taboolib:common:6.5.1`。
 
 新插件不回退到 `io.izzel.taboolib` 分组。旧工程可继续使用旧 ID `io.izzel.taboolib` 和对应的 `2.0.39-wcpe.N` 系列插件，已发布版本见 [Releases](https://github.com/wcpe/taboolib-gradle-plugin/releases/latest)。
 
-## 引用方式
+## 3.1.0 引用方式
 
 在 `settings.gradle.kts` 中添加插件仓库：
 
@@ -26,12 +35,12 @@ pluginManagement {
 ```kotlin
 import io.izzel.taboolib.gradle.*
 
-plugins { id("top.wcpe.taboolib") version "3.0.2" }
+plugins { id("top.wcpe.taboolib") version "3.1.0" }
 
 taboolib {
     env { install(Basic, Bukkit) }
     version {
-        taboolib = "6.4.7"
+        taboolib = "6.5.1"
         coroutines = "1.8.1"
     }
 }
@@ -51,7 +60,7 @@ taboolib {
 
 ### 共享运行库的包名和升级
 
-**首次迁移要同步升级构建插件和提供者。** 上面的 3.0.2 / 6.4.7 示例生成带版本的包名，例如 `kotlin2321`。改用固定包名时，请用新版构建插件重打所有引用旧包名的共享消费者，停服后一并更换 Provider 和消费者。只换其中一侧可能在插件启用或执行挂起函数时缺类。
+**首次迁移要同步升级构建插件和提供者。** 旧版 3.0.2 / 6.4.7 组合生成带版本的包名，例如 `kotlin2321`。改用固定包名时，请用新版构建插件重打所有引用旧包名的共享消费者，停服后一并更换 Provider 和消费者。只换其中一侧可能在插件启用或执行挂起函数时缺类。
 
 启用 Kotlin 重定位的共享瘦包和自建提供者在 `META-INF/taboolib/version.properties` 写入 `kotlin-relocation=shared`。字节码中的 Kotlin 和协程引用使用 `taboolib.kotlin.*` 与 `taboolib.kotlinx.coroutines.*`。共享瘦包排除这两套包名下的运行库实现并关闭自行下载，自建提供者保留自己的下载策略。
 
@@ -88,10 +97,10 @@ taboolib {
 运行真实消费工程回归：
 
 ```powershell
-.\gradlew.bat functionalTest validatePlugins --no-configuration-cache --max-workers=2
+.\gradlew.bat functionalTest validatePlugins --configuration-cache --configuration-cache-problems=fail --max-workers=2
 ```
 
-回归覆盖依赖内联、可加载字节码重定位、二次构建、删除输出后的缓存恢复、描述及依赖变更、分类产物和损坏字节码后的恢复。测试只使用 Gradle 自带 TestKit，过程证据写入 `.tmp/cache-functional-test/`。
+回归覆盖单模块、设置插件、构建约定、版本目录、复合构建依赖替换、共享与内嵌双包、依赖内联、可加载字节码重定位、二次构建、删除输出后的缓存恢复、描述及依赖变更、分类产物和损坏字节码后的恢复。测试只使用 Gradle 自带 TestKit，过程证据写入 `.tmp/cache-functional-test/`。
 
 本地验证可用独立版本坐标发布，不覆盖正式发行版本：
 

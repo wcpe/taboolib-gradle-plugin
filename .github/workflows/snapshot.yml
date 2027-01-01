@@ -106,7 +106,8 @@ jobs:
           <!-- taboolib-gradle-plugin-pr-snapshot -->
           ## Gradle 插件快照已发布
 
-          - 插件 ID：\`top.wcpe.taboolib\`
+          - 项目插件 ID：\`top.wcpe.taboolib\`
+          - 设置插件 ID：\`top.wcpe.taboolib.settings\`
           - 快照版本：\`${SNAPSHOT_VERSION}\`
           - 仓库：\`https://maven.wcpe.top/repository/maven-snapshots/\`
           - 构建提交：\`${GITHUB_SHA}\`

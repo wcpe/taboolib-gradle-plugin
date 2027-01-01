@@ -70,6 +70,7 @@ jobs:
       - name: 生成插件实现与标记 POM
         run: >-
           ./gradlew generatePomFileForPluginMavenPublication generatePomFileForTaboolibPluginMarkerMavenPublication
+          generatePomFileForTaboolibSettingsPluginMarkerMavenPublication
           -Pversion="$VERSION" --no-daemon --console=plain --stacktrace
 
       - name: 校验插件实现、标记及标记依赖坐标
@@ -84,12 +85,14 @@ jobs:
           version = os.environ['VERSION']
           implementation = ('top.wcpe.taboolib', 'taboolib-gradle-plugin', version)
           marker = ('top.wcpe.taboolib', 'top.wcpe.taboolib.gradle.plugin', version)
-          for publication, expected in [('pluginMaven', implementation), ('taboolibPluginMarkerMaven', marker)]:
+          settings = ('top.wcpe.taboolib.settings', 'top.wcpe.taboolib.settings.gradle.plugin', version)
+          for publication, expected in [('pluginMaven', implementation), ('taboolibPluginMarkerMaven', marker),
+                                        ('taboolibSettingsPluginMarkerMaven', settings)]:
               pom = ET.parse(f'build/publications/{publication}/pom-default.xml')
               actual = coordinates(pom)
               if actual != expected:
                   raise SystemExit(f'{publication} 发布坐标错误：{actual}，应为 {expected}')
-              if expected == marker:
+              if expected in (marker, settings):
                   dependencies = [coordinates(dep) for dep in pom.findall('{*}dependencies/{*}dependency')]
                   if dependencies != [implementation]:
                       raise SystemExit(f'标记依赖错误：{dependencies}，应仅依赖 {implementation}')
