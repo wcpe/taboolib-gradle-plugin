@@ -2,6 +2,14 @@
 
 ## 未发布
 
+- 新增可选的 `top.wcpe.taboolib.settings` 插件，按项目路径指定公共约定、库、装配项目和提供者。支持集中仓库、版本目录、构建约定和复合构建依赖替换。
+- 项目 DSL 增加 `role`、`frameworkVersion`、`install`、`embedProjects`、`embed` 及插件描述、运行环境、重定位和产物配置。保留旧入口。
+- `packaging(SHARED, EMBEDDED)` 将两种包接入标准 `build`。新增独立归档与产物检查任务，保留旧单包行为。
+- 限定自动注册的 Sponge 仓库分组，支持关闭项目仓库注册。Kotlin 版本以目标项目的实际插件为准。
+- 测试覆盖 Kotlin 和 Groovy 配置、项目隔离与缓存恢复。CI 加入 Windows 构建。
+
+## 3.1.0
+
 - **共享包首次迁移需重新打包。** 共享瘦包和自建提供者改用固定包名 `taboolib.kotlin`、`taboolib.kotlinx.coroutines`。首次迁移时同步更换提供者和旧共享包。后续升级二进制兼容的运行库时，可以保留原共享消费者。
 - 共享模式的协程编译依赖默认使用 1.8.1，可显式选择旧版 API。独立包和回退包保留按版本重定位的行为。
 

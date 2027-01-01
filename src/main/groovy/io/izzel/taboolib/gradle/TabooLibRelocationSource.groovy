@@ -183,7 +183,7 @@ class TabooLibRelocationSource implements Serializable {
         target.kotlinVersion = rawKotlinVersion
         target.exclude = exclude.get()
         target.modules = modules.get()
-        target.pluginDescription = pluginDescription.get()
+        target.pluginDescription = pluginDescription.get().forPackaging()
 
         target.envDebug = envDebug.get()
         target.forceDownloadInDev = forceDownloadInDev.get()
@@ -212,8 +212,8 @@ class TabooLibRelocationSource implements Serializable {
         // 每次都重建 Map（而不是在原 Map 上追加），保证反复取用时结果不变。
         Map<String, String> relocations = new LinkedHashMap<>(userRelocations.get())
         if (!skipTabooLibRelocateValue) {
-            String root = rootPackage.getOrNull() ?: projectGroup.get()
-            relocations['taboolib'] = root + '.taboolib'
+            target.relocationRoot = rootPackage.getOrNull() ?: projectGroup.get()
+            relocations['taboolib'] = target.relocationRoot + '.taboolib'
         }
         if (!skipKotlinRelocateValue && compactKotlinVersion != null) {
             // 共享包的版本信息记录编译基线。升级提供者时引用路径不变，实际加载版本由提供者决定。

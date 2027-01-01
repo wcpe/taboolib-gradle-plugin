@@ -16,8 +16,12 @@ permissions:
 
 jobs:
   check:
-    name: Gradle 9.9.3 构建与缓存回归
-    runs-on: ubuntu-latest
+    name: Gradle 9.9.3 构建与缓存回归（${{ matrix.os }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - name: 检出代码
@@ -40,16 +44,17 @@ jobs:
       - name: 构建、功能回归与插件校验
         # build 依赖 check，check 已包含真实消费工程 functionalTest。
         env:
-          VERSION: ${{ inputs.version }}
+          ORG_GRADLE_PROJECT_version: ${{ inputs.version }}
+          JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8
         run: >-
-          gradle build validatePlugins ${VERSION:+"-Pversion=$VERSION"}
-          --no-daemon --no-configuration-cache --console=plain --stacktrace --max-workers=2
+          gradle build validatePlugins
+          --no-daemon --configuration-cache --configuration-cache-problems=fail --console=plain --stacktrace --max-workers=2
 
       - name: 保留验证报告
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: taboolib-check-gradle-9.9.3
+          name: taboolib-check-gradle-9.9.3-${{ matrix.os }}
           path: |
             build/reports/
             build/test-results/

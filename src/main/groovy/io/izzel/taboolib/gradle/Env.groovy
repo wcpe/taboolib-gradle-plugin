@@ -79,16 +79,39 @@ class Env {
      * 运行期（PrimitiveLoader）读到它后会跳过模块下载并直接调用内嵌的初始化方法。
      */
     boolean bundleModules = false
+    private boolean bundleModulesExplicit
+    private Set<PackagingMode> modes = Collections.emptySet()
+    private boolean providerRole
+
+    void selectPackaging(PackagingMode... requested) {
+        if (!requested || requested.any { it == null }) {
+            throw new InvalidUserDataException('[TabooLib] packaging 至少需要指定一种打包模式')
+        }
+        def selected = EnumSet.copyOf(requested.toList())
+        if (selected.size() > 1 && selected.contains(PackagingMode.ON_DEMAND)) {
+            throw new InvalidUserDataException('[TabooLib] ON_DEMAND 仅支持单包，可同时构建 SHARED 和 EMBEDDED')
+        }
+        modes = Collections.unmodifiableSet(selected)
+    }
+
+    boolean isDualPackaging() { modes.size() == 2 }
+
+    boolean isProviderRole() { providerRole }
+
+    void useProviderRole(boolean value) { providerRole = value }
+
+    boolean hasPackaging() { !modes.empty }
 
     boolean getBundleModules() {
-        return bundleModules
+        return providerRole || (modes.empty ? bundleModules : modes.size() == 1 && modes.contains(PackagingMode.EMBEDDED))
     }
 
     boolean isBundleModules() {
-        return bundleModules
+        return getBundleModules()
     }
 
     void setBundleModules(boolean value) {
+        bundleModulesExplicit = true
         bundleModules = value
     }
 
@@ -105,6 +128,8 @@ class Env {
     private boolean sharedTabooLibExplicit = false
 
     boolean getSharedTabooLib() {
+        if (providerRole) return false
+        if (!modes.empty) return modes.contains(PackagingMode.SHARED)
         if (bundleModules && !sharedTabooLibExplicit) {
             return false
         }
@@ -162,7 +187,16 @@ class Env {
     /** 只在解析依赖或打包时校验最终值，允许分多次配置环境。 */
     void validatePackaging() {
         boolean effectiveShared = getSharedTabooLib()
-        if (effectiveShared && bundleModules) {
+        if (providerRole && !modes.empty) {
+            throw new InvalidUserDataException('[TabooLib] PROVIDER 角色已负责内嵌框架，不能设置 packaging')
+        }
+        if (providerRole || !modes.empty) {
+            if ((sharedTabooLibExplicit && sharedTabooLib != effectiveShared) ||
+                    (bundleModulesExplicit && bundleModules != getBundleModules()) || sharedTabooLibFallback) {
+                throw new InvalidUserDataException('[TabooLib] 打包模式与旧配置冲突，请检查 sharedTabooLib、bundleModules 和 sharedTabooLibFallback')
+            }
+        }
+        if (effectiveShared && getBundleModules()) {
             throw new InvalidUserDataException('[TabooLib] sharedTabooLib 与 bundleModules 不能同时启用')
         }
         if (sharedTabooLibFallback && !effectiveShared) {

@@ -115,6 +115,13 @@ gradlePlugin {
     vcsUrl.set("https://github.com/wcpe/taboolib-gradle-plugin")
 
     plugins {
+        create("taboolibSettings") {
+            id = "top.wcpe.taboolib.settings"
+            displayName = "TabooLib 多项目配置"
+            description = "按 Gradle 项目路径声明 TabooLib 公共约定、模块角色和依赖"
+            implementationClass = "io.izzel.taboolib.gradle.TabooLibSettingsPlugin"
+            tags.set(listOf("taboolib", "minecraft", "settings"))
+        }
         create("taboolib") {
             id = "top.wcpe.taboolib"
             displayName = "TabooLib Gradle Plugin"

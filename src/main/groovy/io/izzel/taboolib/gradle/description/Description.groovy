@@ -27,6 +27,21 @@ class Description implements Serializable {
         nukkitApi('1.0.0')
     }
 
+    /** 生成器只向副本中追加提供者，不修改用户声明和其他变体。 */
+    Description forPackaging() {
+        def copy = new Description()
+        copy.name = name
+        copy.spongeDesc = spongeDesc
+        copy.con = con
+        copy.lin = lin
+        copy.bukkitNodes = bukkitNodes
+        copy.nukkitNodes = nukkitNodes
+        copy.bungeeNodes = bungeeNodes
+        copy.hytaleNodes = hytaleNodes
+        copy.dep.dependencies.addAll(dep.dependencies)
+        return copy
+    }
+
     def name(name) {
         this.name = name
     }
